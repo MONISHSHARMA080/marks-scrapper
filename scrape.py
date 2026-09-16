@@ -350,6 +350,28 @@ def extract_and_append_data(page, usn: str):
 
     print(f"[+] Updated {len(rows)} subject rows for {usn} in {CSV_RESULTS_FILE}")
 
+def append_failed_usn(usn: str):
+    existing_rows = []
+    if os.path.exists(CSV_RESULTS_FILE):
+        with open(CSV_RESULTS_FILE, mode="r", newline="", encoding="utf-8") as f:
+            reader = csv.reader(f)
+            for r in reader:
+                if not r:
+                    continue
+                # Keep the row if it's not the current USN
+                if r[0].strip().lower() != usn.strip().lower():
+                    existing_rows.append(r)
+
+    # Write back all other rows and then append the NULL row for this USN
+    with open(CSV_RESULTS_FILE, mode="w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        for r in existing_rows:
+            writer.writerow(r)
+            
+        writer.writerow([usn] + ["NULL"] * 15)
+
+    print(f"[+] Recorded {usn} as NULL in {CSV_RESULTS_FILE}")
+
 def handle_dialog(dialog_state, dialog):
     dialog_state["message"] = dialog.message
     print(f"  [-] Alert intercepted: {dialog.message}")
@@ -523,6 +545,7 @@ def scrape_marks():
 
         if not success:
             print(f"[-] Exhausted all 4 attempts for {usn}. Moving to the next...")
+            append_failed_usn(usn)
 
         if idx < len(usn_list):
             print("\nProceeding to next USN in 2 seconds...")
