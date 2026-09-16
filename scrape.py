@@ -29,26 +29,26 @@ def _cleanup():
         try:
             print("\n[cleanup] Closing Antigravity session…", flush=True)
             _agy_session.close()
-        except Exception:
+        except BaseException:
             pass
         _agy_session = None
     if _browser is not None:
         try:
             print("\n[cleanup] Closing browser…", flush=True)
             _browser.close()
-        except Exception:
+        except BaseException:
             pass
         _browser = None
     if _playwright is not None:
         try:
             print("\n[cleanup] Closing Playwright…", flush=True)
             _playwright.stop()
-        except Exception:
+        except BaseException:
             pass
         _playwright = None
 
 def _signal_handler(signum, frame):
-    """Handle SIGINT (Ctrl-C) and SIGTERM gracefully."""
+    """Handle SIGINT (Ctrl-C), SIGTERM, and SIGTSTP (Ctrl-Z) gracefully."""
     print(f"\n[cleanup] Received signal {signum}. Shutting down…", flush=True)
     _cleanup()
     sys.exit(0)
@@ -56,6 +56,8 @@ def _signal_handler(signum, frame):
 atexit.register(_cleanup)
 signal.signal(signal.SIGINT,  _signal_handler)
 signal.signal(signal.SIGTERM, _signal_handler)
+if hasattr(signal, "SIGTSTP"):
+    signal.signal(signal.SIGTSTP, _signal_handler)
 # ─────────────────────────────────────────────────────────────────────────────
 
 try:
