@@ -1,53 +1,195 @@
+import atexit
 import csv
-import os
-import subprocess
+import signal
 import sys
 import time
+import ddddocr
 from playwright.sync_api import sync_playwright
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass  # dotenv optional — set GEMINI_API_KEY in your shell env instead
+
+import subprocess, json, os
+
+# ── Graceful browser cleanup ──────────────────────────────────────────────────
+# Holds the active Playwright browser instance and persistent agy session
+_browser = None
+_playwright = None
+_agy_session = None
+
+def _cleanup():
+    """Close the browser, Playwright runtime, and agy persistent session."""
+    global _browser, _playwright, _agy_session
+    if _agy_session is not None:
+        try:
+            print("\n[cleanup] Closing Antigravity session…", flush=True)
+            _agy_session.close()
+        except Exception:
+            pass
+        _agy_session = None
+    if _browser is not None:
+        try:
+            print("\n[cleanup] Closing browser…", flush=True)
+            _browser.close()
+        except Exception:
+            pass
+        _browser = None
+    if _playwright is not None:
+        try:
+            print("\n[cleanup] Closing Playwright…", flush=True)
+            _playwright.stop()
+        except Exception:
+            pass
+        _playwright = None
+
+def _signal_handler(signum, frame):
+    """Handle SIGINT (Ctrl-C) and SIGTERM gracefully."""
+    print(f"\n[cleanup] Received signal {signum}. Shutting down…", flush=True)
+    _cleanup()
+    sys.exit(0)
+
+atexit.register(_cleanup)
+signal.signal(signal.SIGINT,  _signal_handler)
+signal.signal(signal.SIGTERM, _signal_handler)
+# ─────────────────────────────────────────────────────────────────────────────
 
 try:
-    import ddddocr
+    from google import genai
+    from google.genai import types as genai_types
+    _GENAI_AVAILABLE = True
 except ImportError:
-    ddddocr = None
+    _GENAI_AVAILABLE = False
 
+class AntigravitySession:
+    """Manages a persistent, warm agy CLI process over NDJSON streaming pipes.
+    
+    Avoids the 15-25s cold-start penalty per captcha, eliminates repeated
+    tool/plugin scans, and prevents terminal signal suspension (SIGTTIN/do_signal_stop).
+    """
+    def __init__(self, model: str = "gemini-3.7-flash-low", effort: str = "low"):
+        self.model = model
+        self.effort = effort
+        self.proc = None
+        self._start_process()
+
+    def _start_process(self):
+        try:
+            print(" [agy] Warming up Antigravity CLI persistent session...", flush=True)
+            self.proc = subprocess.Popen(
+                [
+                    "agy",
+                    "--dangerously-skip-permissions",
+                    "--disable-slash-commands",
+                    "--model", self.model,
+                    "--effort", self.effort,
+                    "--input-format", "stream-json",
+                    "--output-format", "stream-json",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            # Read init handshake event
+            for line in self.proc.stdout:
+                line_str = line.strip()
+                if not line_str:
+                    continue
+                try:
+                    ev = json.loads(line_str)
+                    if ev.get("event") == "init":
+                        print(" [agy] Antigravity CLI warm session ready! (queries take ~3s)", flush=True)
+                        break
+                except Exception:
+                    pass
+        except Exception as e:
+            print(f" [-] Failed to start agy persistent session: {e}", flush=True)
+            self.proc = None
+
+    def query(self, prompt: str, timeout: float = 25.0) -> str:
+        if self.proc is None or self.proc.poll() is not None:
+            self._start_process()
+            if self.proc is None:
+                return ""
+
+        msg = {
+            "event": "user",
+            "message": {
+                "content": [{"type": "text", "text": prompt}]
+            }
+        }
+        try:
+            self.proc.stdin.write(json.dumps(msg) + "\n")
+            self.proc.stdin.flush()
+
+            t_start = time.time()
+            for line in self.proc.stdout:
+                if time.time() - t_start > timeout:
+                    print(" [-] agy query timed out", flush=True)
+                    break
+                line_str = line.strip()
+                if not line_str:
+                    continue
+                try:
+                    ev = json.loads(line_str)
+                    if ev.get("event") == "result":
+                        res = ev.get("result", {})
+                        return res.get("response", "").strip()
+                except Exception:
+                    pass
+        except Exception as e:
+            print(f" [-] Error communicating with agy session: {e}", flush=True)
+        return ""
+
+    def close(self):
+        if self.proc is not None:
+            try:
+                self.proc.stdin.close()
+                self.proc.terminate()
+                self.proc.wait(timeout=2)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+            self.proc = None
 
 def extract_text_from_image_with_antigravity(
-    image_path: str, 
-    instruction: str = "Extract all text exactly as written. Strictly preserve letter capitalization (differentiate uppercase and lowercase characters carefully, do not convert uppercase letters to lowercase). Reply with only the text."
+    image_path: str,
+    instruction: str = (
+        "Extract all text exactly as written. "
+        "Strictly preserve letter capitalization (differentiate uppercase and "
+        "lowercase characters carefully, do not convert uppercase letters to "
+        "lowercase). Reply with only the text."
+    ),
 ) -> str:
-    """
-    Calls the local authenticated Antigravity CLI to read an image
-    and return the extracted text using your Antigravity subscription ($0 extra).
-    """
+    global _agy_session
     abs_path = os.path.abspath(image_path)
-    prompt = f"Read the image at {abs_path}. {instruction}"
-    print(F' in the extract_text_from_image_with_antigravity function and the image path is {abs_path} ')
-    
-    result = subprocess.run(
-        ["agy", "--dangerously-skip-permissions", "-p", prompt],
-        capture_output=True,
-        text=True,
-        check=True
-    )
-    print(F' result: {result} \n\n ')
-    
-    return result.stdout.strip()
+    prompt = f"Read the image file at {abs_path}. {instruction}"
+    print(f" [agy] Sending image to persistent Antigravity CLI session: {abs_path}")
+
+    if _agy_session is None:
+        _agy_session = AntigravitySession()
+
+    text = _agy_session.query(prompt)
+    print(f" [agy] Extracted text: {text!r}")
+    return text
+
 
 
 def extract_text_with_ocr(image_path: str) -> str:
-    """
-    Extracts text from an image using a local OCR tool (ddddocr).
-    """
     abs_path = os.path.abspath(image_path)
+    print(F' in the ocr ')
 
-    if ddddocr is None:
-        return "[OCR library not installed: run 'pip install ddddocr']"
-
-    # Try ddddocr - default model works best for this captcha style.
-    # NOTE: set_ranges(6) was tested and causes empty output for this captcha type,
-    # so it is intentionally omitted here.
     try:
-        ocr = ddddocr.DdddOcr(show_ad=False)
+        # Use beta=True to enable the case-sensitive model
+        ocr = ddddocr.DdddOcr(show_ad=False, beta=True)
+        # BUG in ddddocr 1.6.1: Passing an integer to set_ranges slices the Chinese charset
+        # and breaks OCR. Must pass a string of allowed characters explicitly.
+        ocr.set_ranges("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
         with open(abs_path, "rb") as f:
             return ocr.classification(f.read()).strip()
     except Exception as e:
@@ -190,6 +332,8 @@ def extract_and_append_data(page, usn: str):
     print(f"[+] Appended {len(rows)} subject rows to {CSV_RESULTS_FILE}")
 
 def scrape_marks():
+    global _browser, _playwright
+
     csv_file = sys.argv[1] if len(sys.argv) > 1 else "usns.csv"
     usn_list = load_usns(csv_file)
 
@@ -200,80 +344,131 @@ def scrape_marks():
     init_csv()
     print(f"[*] Loaded {len(usn_list)} USN(s) from {csv_file}")
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=False)
-        context = browser.new_context(ignore_https_errors=True)
-        page = context.new_page()
+    # Warm up Pattern A (persistent Antigravity session) in background
+    global _agy_session
+    if _agy_session is None:
+        _agy_session = AntigravitySession()
 
-        for idx, usn in enumerate(usn_list, 1):
-            print("\n" + "=" * 60)
-            print(f"[{idx}/{len(usn_list)}] Processing USN: {usn}")
-            print("=" * 60)
+    p = sync_playwright().start()
+    _playwright = p
+    browser = p.chromium.launch(headless=False)
+    _browser = browser
+    context = browser.new_context(ignore_https_errors=True)
+    page = context.new_page()
+
+    for idx, usn in enumerate(usn_list, 1):
+        print("\n" + "=" * 60)
+        print(f"[{idx}/{len(usn_list)}] Processing USN: {usn}")
+        print("=" * 60)
+
+        try:
+            page.goto(URL, wait_until="domcontentloaded")
+
+            # Wait for USN field and auto-fill it
+            page.wait_for_selector("#usn", timeout=15000)
+            page.fill("#usn", usn)
+            print(f"[+] Filled USN: {usn}")
+
+            page.wait_for_selector("#captcha", timeout=15000)
+            img_elem = page.locator("#captcha")
+            target_image_path = os.path.join("results", f"img_{usn}.png")
+            img_elem.screenshot(path=target_image_path)
+            print(f"[+] Saved image to {target_image_path}")
+
+            # Pass image path to both extraction methods and compare
+            ocr_text = extract_text_with_ocr(target_image_path)
+
+            print("\n" + "-" * 40)
+            print("[captcha comparison]")
+            print(f"  OCR (ddddocr)   : {ocr_text!r}")
+
+            import threading, concurrent.futures
+
+            gemini_result = {"text": None}
+            agy_result    = {"text": None}
+
+            def _run_gemini():
+                api_key = os.environ.get("GEMINI_API_KEY")
+                if _GENAI_AVAILABLE and api_key:
+                    try:
+                        client = genai.Client(api_key=api_key)
+                        with open(target_image_path, "rb") as f:
+                            img_bytes = f.read()
+                        response = client.models.generate_content(
+                            model="gemini-2.5-flash",
+                            contents=[
+                                genai_types.Part.from_bytes(data=img_bytes, mime_type="image/png"),
+                                "Extract all text exactly as written in this captcha. Strictly preserve letter capitalization. Reply with ONLY the text."
+                            ]
+                        )
+                        gemini_result["text"] = response.text.strip() if response.text else ""
+                    except Exception as e:
+                        print(f"  [-] Gemini API error: {e}")
+                else:
+                    gemini_result["text"] = ""
+
+            def _run_agy():
+                agy_result["text"] = extract_text_from_image_with_antigravity(target_image_path)
+
+            # Run Gemini API and agy concurrently
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                f_gemini = pool.submit(_run_gemini)
+                f_agy    = pool.submit(_run_agy)
+                concurrent.futures.wait([f_gemini, f_agy])
+
+            print("-" * 40)
+            print(f"  Gemini API      : {gemini_result['text']!r}")
+            print(f"  Antigravity CLI : {agy_result['text']!r}")
+            print("-" * 40 + "\n")
+
+            # Prioritize Pattern A (Antigravity CLI persistent session), then Gemini API, then local OCR
+            extracted_text = agy_result["text"] or gemini_result["text"] or ocr_text
+            print(f"[+] Using Pattern A (Antigravity CLI persistent session) for security code: {extracted_text!r}")
+
+            # Prompt user in terminal
+            print("\n>>> ACTION REQUIRED <<<")
+            print(f"1. Security Code auto-filled with Pattern A: {extracted_text!r} (verify in browser).")
+            print("2. Click 'Result'.")
+            print("Waiting for results table to load...")
+
+            # Auto-focus the input box and prefill extracted security code
+            page.focus("#securityCode")
+            if extracted_text:
+                page.fill("#securityCode", extracted_text)
+
+            # Wait for results or summary card to render
+            page.wait_for_selector("table, .cn-result-card", timeout=120000)
+            print("[+] Results loaded!")
+            page.wait_for_timeout(1000)
+
+            # Link selector to open the full detailed page
+            details_link_selector = "body > div.uk-container > div.uk-padding-small.cn-result-card.uk-margin-small-top.uk-margin-medium-bottom > div > div:nth-child(2) > div > div.uk-text-right.cnv-align > a"
 
             try:
-                page.goto(URL, wait_until="domcontentloaded")
+                print(f"[*] Looking for detailed grade card link...")
+                page.wait_for_selector(details_link_selector, timeout=10000)
+                print(f"[+] Found link, clicking to navigate to detail page...")
 
-                # Wait for USN field and auto-fill it
-                page.wait_for_selector("#usn", timeout=15000)
-                page.fill("#usn", usn)
-                print(f"[+] Filled USN: {usn}")
+                with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
+                    page.click(details_link_selector)
 
-                page.wait_for_selector("#captcha", timeout=15000)
-                img_elem = page.locator("#captcha")
-                target_image_path = os.path.join("results", f"img_{usn}.png")
-                img_elem.screenshot(path=target_image_path)
-                print(f"[+] Saved image to {target_image_path}")
+                print(f"[+] Successfully navigated to detailed page: {page.url}")
+                page.wait_for_timeout(1500)
+            except Exception as link_err:
+                print(f"[-] Notice: Could not click detail link (or already on page): {link_err}")
 
-                # Pass image path to extract_text_from_image_with_antigravity and print result
-                ocr_text = extract_text_with_ocr(target_image_path)
-                print(f"[+] (Reference) OCR text: {ocr_text}")
-                extracted_text = extract_text_from_image_with_antigravity(target_image_path)
-                print(f"Extracted text: {extracted_text}")
+            # Extract structured table and write directly to CSV
+            extract_and_append_data(page, usn)
 
-                # Reference OCR call (for comparison)
+        except Exception as e:
+            print(f"[-] Error processing {usn}: {e}")
 
-                # Prompt user in terminal
-                print("\n>>> ACTION REQUIRED <<<")
-                print("1. Enter the Security Code in the open browser.")
-                print("2. Click 'Result'.")
-                print("Waiting for results table to load...")
+        if idx < len(usn_list):
+            print("\nProceeding to next USN in 2 seconds...")
+            time.sleep(2)
 
-                # Auto-focus the input box for convenience
-                page.focus("#securityCode")
-
-                # Wait for results or summary card to render
-                page.wait_for_selector("table, .cn-result-card", timeout=120000)
-                print("[+] Results loaded!")
-                page.wait_for_timeout(1000)
-
-                # Link selector to open the full detailed page
-                details_link_selector = "body > div.uk-container > div.uk-padding-small.cn-result-card.uk-margin-small-top.uk-margin-medium-bottom > div > div:nth-child(2) > div > div.uk-text-right.cnv-align > a"
-                
-                try:
-                    print(f"[*] Looking for detailed grade card link...")
-                    page.wait_for_selector(details_link_selector, timeout=10000)
-                    print(f"[+] Found link, clicking to navigate to detail page...")
-                    
-                    with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
-                        page.click(details_link_selector)
-                    
-                    print(f"[+] Successfully navigated to detailed page: {page.url}")
-                    page.wait_for_timeout(1500)
-                except Exception as link_err:
-                    print(f"[-] Notice: Could not click detail link (or already on page): {link_err}")
-
-                # Extract structured table and write directly to CSV
-                extract_and_append_data(page, usn)
-
-            except Exception as e:
-                print(f"[-] Error processing {usn}: {e}")
-
-            if idx < len(usn_list):
-                print("\nProceeding to next USN in 2 seconds...")
-                time.sleep(2)
-
-        print("\n[*] Finished processing all USNs. Closing browser session.")
-        browser.close()
+    print("\n[*] Finished processing all USNs.")
+    _cleanup()
 
 if __name__ == "__main__":
     scrape_marks()
