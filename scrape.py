@@ -309,8 +309,24 @@ def extract_and_append_data(page, usn: str):
     cgpa = data.get("cgpa", "")
     rows = data.get("rows", [])
 
-    with open(CSV_RESULTS_FILE, mode="a", newline="", encoding="utf-8") as f:
+    # Read existing rows and filter out the current USN to avoid duplicates
+    existing_rows = []
+    if os.path.exists(CSV_RESULTS_FILE):
+        with open(CSV_RESULTS_FILE, mode="r", newline="", encoding="utf-8") as f:
+            reader = csv.reader(f)
+            for r in reader:
+                if not r:
+                    continue
+                # Keep the row if it's not the current USN
+                if r[0].strip().lower() != usn.strip().lower():
+                    existing_rows.append(r)
+
+    # Write back all other rows and then append the new ones for this USN
+    with open(CSV_RESULTS_FILE, mode="w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
+        for r in existing_rows:
+            writer.writerow(r)
+            
         for row in rows:
             # COURSE CODE, COURSE NAME, CIE, SEE, TOTAL, CREDITS REG, CREDITS EARNED, GRADE POINT, GRADE
             writer.writerow([
@@ -332,7 +348,7 @@ def extract_and_append_data(page, usn: str):
                 row[8] if len(row) > 8 else ""
             ])
 
-    print(f"[+] Appended {len(rows)} subject rows to {CSV_RESULTS_FILE}")
+    print(f"[+] Updated {len(rows)} subject rows for {usn} in {CSV_RESULTS_FILE}")
 
 def handle_dialog(dialog_state, dialog):
     dialog_state["message"] = dialog.message
