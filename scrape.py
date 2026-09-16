@@ -7,13 +7,14 @@ import functools
 import concurrent.futures
 import ddddocr
 from playwright.sync_api import sync_playwright
+import subprocess, json, os
+from dotenv import load_dotenv
+
 try:
-    from dotenv import load_dotenv
     load_dotenv()
 except ImportError:
     pass  # dotenv optional — set GEMINI_API_KEY in your shell env instead
 
-import subprocess, json, os
 
 # ── Graceful browser cleanup ──────────────────────────────────────────────────
 # Holds the active Playwright browser instance and persistent agy session
