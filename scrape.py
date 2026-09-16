@@ -15,6 +15,7 @@ def extract_text_from_image_with_antigravity(
     """
     abs_path = os.path.abspath(image_path)
     prompt = f"Read the image at {abs_path}. {instruction}"
+    print(F' in the extract_text_from_image_with_antigravity function and the image path is {abs_path} ')
     
     result = subprocess.run(
         ["agy", "--dangerously-skip-permissions", "-p", prompt],
@@ -22,6 +23,7 @@ def extract_text_from_image_with_antigravity(
         text=True,
         check=True
     )
+    print(F' result: {result} \n\n ')
     
     return result.stdout.strip()
 
@@ -189,6 +191,17 @@ def scrape_marks():
                 page.fill("#usn", usn)
                 print(f"[+] Filled USN: {usn}")
 
+                # Capture captcha image element (document.querySelector("#captcha"))
+                page.wait_for_selector("#captcha", timeout=15000)
+                captcha_elem = page.locator("#captcha")
+                captcha_image_path = os.path.join("results", f"captcha_{usn}.png")
+                captcha_elem.screenshot(path=captcha_image_path)
+                print(f"[+] Saved CAPTCHA image to {captcha_image_path}")
+
+                # Pass image path to extract_text_from_image_with_antigravity and print result
+                extracted_captcha = extract_text_from_image_with_antigravity(captcha_image_path)
+                print(f"[+] Extracted CAPTCHA text: {extracted_captcha}")
+
                 # Prompt user for captcha in terminal
                 print("\n>>> ACTION REQUIRED <<<")
                 print("1. Enter the Security Code (CAPTCHA) in the open browser.")
@@ -219,12 +232,7 @@ def scrape_marks():
                 except Exception as link_err:
                     print(f"[-] Notice: Could not click detail link (or already on page): {link_err}")
 
-                # 1. Save full-page screenshot
-                screenshot_filename = os.path.join("results", f"{usn}.png")
-                page.screenshot(path=screenshot_filename, full_page=True)
-                print(f"[+] Saved screenshot: {screenshot_filename}")
-
-                # 2. Extract structured table and write directly to CSV
+                # Extract structured table and write directly to CSV
                 extract_and_append_data(page, usn)
 
             except Exception as e:
