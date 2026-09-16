@@ -1,8 +1,30 @@
 import csv
 import os
+import subprocess
 import sys
 import time
 from playwright.sync_api import sync_playwright
+
+def extract_text_from_image_with_antigravity(
+    image_path: str, 
+    instruction: str = "Extract all text exactly as written. Reply with only the text."
+) -> str:
+    """
+    Calls the local authenticated Antigravity CLI to read an image
+    and return the extracted text using your Antigravity subscription ($0 extra).
+    """
+    abs_path = os.path.abspath(image_path)
+    prompt = f"Read the image at {abs_path}. {instruction}"
+    
+    result = subprocess.run(
+        ["agy", "--dangerously-skip-permissions", "-p", prompt],
+        capture_output=True,
+        text=True,
+        check=True
+    )
+    
+    return result.stdout.strip()
+
 
 URL = "https://rnsit-results.contineo.in"
 CSV_RESULTS_FILE = os.path.join("results", "results.csv")
