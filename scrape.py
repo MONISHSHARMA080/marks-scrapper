@@ -356,112 +356,154 @@ def scrape_marks():
     context = browser.new_context(ignore_https_errors=True)
     page = context.new_page()
 
+    # --- SETUP DIALOG INTERCEPTION ---
+    dialog_state = {"message": None}
+    def handle_dialog(dialog):
+        dialog_state["message"] = dialog.message
+        print(f"  [-] Alert intercepted: {dialog.message}")
+        try:
+            dialog.accept()
+        except Exception:
+            pass
+    page.on("dialog", handle_dialog)
+    # ---------------------------------
+
     for idx, usn in enumerate(usn_list, 1):
         print("\n" + "=" * 60)
         print(f"[{idx}/{len(usn_list)}] Processing USN: {usn}")
         print("=" * 60)
 
-        try:
-            page.goto(URL, wait_until="domcontentloaded")
-
-            # Wait for USN field and auto-fill it
-            page.wait_for_selector("#usn", timeout=15000)
-            page.fill("#usn", usn)
-            print(f"[+] Filled USN: {usn}")
-
-            page.wait_for_selector("#captcha", timeout=15000)
-            img_elem = page.locator("#captcha")
-            target_image_path = os.path.join("results", f"img_{usn}.png")
-            img_elem.screenshot(path=target_image_path)
-            print(f"[+] Saved image to {target_image_path}")
-
-            # Pass image path to both extraction methods and compare
-            ocr_text = extract_text_with_ocr(target_image_path)
-
-            print("\n" + "-" * 40)
-            print("[captcha comparison]")
-            print(f"  OCR (ddddocr)   : {ocr_text!r}")
-
-            import threading, concurrent.futures
-
-            gemini_result = {"text": None}
-            agy_result    = {"text": None}
-
-            def _run_gemini():
-                api_key = os.environ.get("GEMINI_API_KEY")
-                if _GENAI_AVAILABLE and api_key:
-                    try:
-                        client = genai.Client(api_key=api_key)
-                        with open(target_image_path, "rb") as f:
-                            img_bytes = f.read()
-                        response = client.models.generate_content(
-                            model="gemini-2.5-flash",
-                            contents=[
-                                genai_types.Part.from_bytes(data=img_bytes, mime_type="image/png"),
-                                "Extract all text exactly as written in this captcha. Strictly preserve letter capitalization. Reply with ONLY the text."
-                            ]
-                        )
-                        gemini_result["text"] = response.text.strip() if response.text else ""
-                    except Exception as e:
-                        print(f"  [-] Gemini API error: {e}")
-                else:
-                    gemini_result["text"] = ""
-
-            def _run_agy():
-                agy_result["text"] = extract_text_from_image_with_antigravity(target_image_path)
-
-            # Run Gemini API and agy concurrently
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                f_gemini = pool.submit(_run_gemini)
-                f_agy    = pool.submit(_run_agy)
-                concurrent.futures.wait([f_gemini, f_agy])
-
-            print("-" * 40)
-            print(f"  Gemini API      : {gemini_result['text']!r}")
-            print(f"  Antigravity CLI : {agy_result['text']!r}")
-            print("-" * 40 + "\n")
-
-            # Prioritize Pattern A (Antigravity CLI persistent session), then Gemini API, then local OCR
-            extracted_text = agy_result["text"] or gemini_result["text"] or ocr_text
-            print(f"[+] Using Pattern A (Antigravity CLI persistent session) for security code: {extracted_text!r}")
-
-            # Prompt user in terminal
-            print("\n>>> ACTION REQUIRED <<<")
-            print(f"1. Security Code auto-filled with Pattern A: {extracted_text!r} (verify in browser).")
-            print("2. Click 'Result'.")
-            print("Waiting for results table to load...")
-
-            # Auto-focus the input box and prefill extracted security code
-            page.focus("#securityCode")
-            if extracted_text:
-                page.fill("#securityCode", extracted_text)
-
-            # Wait for results or summary card to render
-            page.wait_for_selector("table, .cn-result-card", timeout=120000)
-            print("[+] Results loaded!")
-            page.wait_for_timeout(1000)
-
-            # Link selector to open the full detailed page
-            details_link_selector = "body > div.uk-container > div.uk-padding-small.cn-result-card.uk-margin-small-top.uk-margin-medium-bottom > div > div:nth-child(2) > div > div.uk-text-right.cnv-align > a"
+        success = False
+        for attempt in range(1, 5):  # Retry up to 4 times
+            dialog_state["message"] = None  # Reset dialog state for this attempt
+            if attempt > 1:
+                print(f"[*] Retry attempt {attempt} for USN: {usn}")
 
             try:
-                print(f"[*] Looking for detailed grade card link...")
-                page.wait_for_selector(details_link_selector, timeout=10000)
-                print(f"[+] Found link, clicking to navigate to detail page...")
+                page.goto(URL, wait_until="domcontentloaded")
 
-                with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
-                    page.click(details_link_selector)
+                # Wait for USN field and auto-fill it
+                page.wait_for_selector("#usn", timeout=15000)
+                page.fill("#usn", usn)
+                print(f"[+] Filled USN: {usn}")
 
-                print(f"[+] Successfully navigated to detailed page: {page.url}")
+                page.wait_for_selector("#captcha", timeout=15000)
+                img_elem = page.locator("#captcha")
+                target_image_path = os.path.join("results", f"img_{usn}.png")
+                img_elem.screenshot(path=target_image_path)
+                print(f"[+] Saved image to {target_image_path}")
+
+                import threading, concurrent.futures
+
+                gemini_result = {"text": None}
+                agy_result    = {"text": None}
+
+                def _run_gemini():
+                    api_key = os.environ.get("GEMINI_API_KEY")
+                    if _GENAI_AVAILABLE and api_key:
+                        try:
+                            client = genai.Client(api_key=api_key)
+                            with open(target_image_path, "rb") as f:
+                                img_bytes = f.read()
+                            response = client.models.generate_content(
+                                model="gemini-2.5-flash",
+                                contents=[
+                                    genai_types.Part.from_bytes(data=img_bytes, mime_type="image/png"),
+                                    "Extract all text exactly as written in this captcha. Strictly preserve letter capitalization. Reply with ONLY the text."
+                                ]
+                            )
+                            gemini_result["text"] = response.text.strip() if response.text else ""
+                        except Exception as e:
+                            print(f"  [-] Gemini API error: {e}")
+                    else:
+                        gemini_result["text"] = ""
+
+                def _run_agy():
+                    agy_result["text"] = extract_text_from_image_with_antigravity(target_image_path)
+
+                # Run Gemini API and agy concurrently
+                with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                    f_gemini = pool.submit(_run_gemini)
+                    f_agy    = pool.submit(_run_agy)
+                    concurrent.futures.wait([f_gemini, f_agy])
+
+                print("-" * 40)
+                print(f"  Gemini API      : {gemini_result['text']!r}")
+                print(f"  Antigravity CLI : {agy_result['text']!r}")
+                print("-" * 40 + "\n")
+
+                # Prioritize Pattern A (Antigravity CLI persistent session), then Gemini API
+                extracted_text = agy_result["text"] or gemini_result["text"] 
+                
+                # Convert to lowercase since this portal uses lowercase captchas
+                if extracted_text:
+                    extracted_text = extracted_text.lower()
+                    
+                print(f"[+] Using Pattern A (Antigravity CLI persistent session) for security code: {extracted_text!r}")
+
+                # Auto-focus the input box and prefill extracted security code
+                page.focus("#securityCode")
+                if extracted_text:
+                    page.fill("#securityCode", extracted_text, timeout=1000)
+
+                # Click Result button
+                result_button_selector = "#result_form > div.uk-margin.uk-text-right > button"
+                print(f"[*] Clicking Result button: {result_button_selector}")
+                page.wait_for_selector(result_button_selector, timeout=10000)
+                
+                # Click using JavaScript to ensure it fires reliably
+                page.evaluate(f"document.querySelector('{result_button_selector}').click()")
+
+                print("Waiting for results table to load (or page to change)...")
+                
+                # Wait briefly to allow any dialogs to appear
                 page.wait_for_timeout(1500)
-            except Exception as link_err:
-                print(f"[-] Notice: Could not click detail link (or already on page): {link_err}")
+                
+                if dialog_state["message"]:
+                    print(f"[-] Form rejected with alert: {dialog_state['message']}. Retrying...")
+                    continue  # Jump to the next attempt in the loop
+                    
+                try:
+                    # Wait for results or summary card to render
+                    page.wait_for_selector("table, .cn-result-card", timeout=15000)
+                except Exception as e:
+                    # If it timed out, check if the table is still missing (page might have reloaded without alert)
+                    if not page.locator("table, .cn-result-card").count():
+                        print("[-] Results table didn't load (captcha might have failed without alert). Retrying...")
+                        continue
+                    else:
+                        raise e
 
-            # Extract structured table and write directly to CSV
-            extract_and_append_data(page, usn)
+                print("[+] Results loaded!")
+                page.wait_for_timeout(1000)
 
-        except Exception as e:
-            print(f"[-] Error processing {usn}: {e}")
+                # Link selector to open the full detailed page
+                details_link_selector = "body > div.uk-container > div.uk-padding-small.cn-result-card.uk-margin-small-top.uk-margin-medium-bottom > div > div:nth-child(2) > div > div.uk-text-right.cnv-align > a"
+
+                try:
+                    print(f"[*] Looking for detailed grade card link...")
+                    page.wait_for_selector(details_link_selector, timeout=10000)
+                    print(f"[+] Found link, clicking to navigate to detail page...")
+
+                    with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
+                        page.click(details_link_selector)
+
+                    print(f"[+] Successfully navigated to detailed page: {page.url}")
+                    page.wait_for_timeout(1500)
+                except Exception as link_err:
+                    print(f"[-] Notice: Could not click detail link (or already on page): {link_err}")
+
+                # Extract structured table and write directly to CSV
+                extract_and_append_data(page, usn)
+                
+                success = True
+                break  # Successful, break out of the retry loop!
+
+            except Exception as e:
+                print(f"[-] Error processing {usn} on attempt {attempt}: {e}")
+
+        if not success:
+            print(f"[-] Exhausted all 4 attempts for {usn}. Moving to the next...")
 
         if idx < len(usn_list):
             print("\nProceeding to next USN in 2 seconds...")
