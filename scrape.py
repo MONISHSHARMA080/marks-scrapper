@@ -5,9 +5,15 @@ import sys
 import time
 from playwright.sync_api import sync_playwright
 
+try:
+    import ddddocr
+except ImportError:
+    ddddocr = None
+
+
 def extract_text_from_image_with_antigravity(
     image_path: str, 
-    instruction: str = "Extract all text exactly as written. Reply with only the text. this image will contian text, and numbers, this is in idea similar to a captcha code but it not that."
+    instruction: str = "Extract all text exactly as written. Strictly preserve letter capitalization (differentiate uppercase and lowercase characters carefully, do not convert uppercase letters to lowercase). Reply with only the text."
 ) -> str:
     """
     Calls the local authenticated Antigravity CLI to read an image
@@ -26,6 +32,27 @@ def extract_text_from_image_with_antigravity(
     print(F' result: {result} \n\n ')
     
     return result.stdout.strip()
+
+
+def extract_text_with_ocr(image_path: str) -> str:
+    """
+    Extracts text from an image using a local OCR tool (ddddocr).
+    """
+    abs_path = os.path.abspath(image_path)
+
+    if ddddocr is None:
+        return "[OCR library not installed: run 'pip install ddddocr']"
+
+    # Try ddddocr - default model works best for this captcha style.
+    # NOTE: set_ranges(6) was tested and causes empty output for this captcha type,
+    # so it is intentionally omitted here.
+    try:
+        ocr = ddddocr.DdddOcr(show_ad=False)
+        with open(abs_path, "rb") as f:
+            return ocr.classification(f.read()).strip()
+    except Exception as e:
+        return f"[ddddocr error: {e}]"
+
 
 
 URL = "https://rnsit-results.contineo.in"
@@ -191,7 +218,6 @@ def scrape_marks():
                 page.fill("#usn", usn)
                 print(f"[+] Filled USN: {usn}")
 
-                # Capture image element (document.querySelector("#captcha"))
                 page.wait_for_selector("#captcha", timeout=15000)
                 img_elem = page.locator("#captcha")
                 target_image_path = os.path.join("results", f"img_{usn}.png")
@@ -199,8 +225,12 @@ def scrape_marks():
                 print(f"[+] Saved image to {target_image_path}")
 
                 # Pass image path to extract_text_from_image_with_antigravity and print result
+                ocr_text = extract_text_with_ocr(target_image_path)
+                print(f"[+] (Reference) OCR text: {ocr_text}")
                 extracted_text = extract_text_from_image_with_antigravity(target_image_path)
-                print(f"[+] Extracted text: {extracted_text}")
+                print(f"Extracted text: {extracted_text}")
+
+                # Reference OCR call (for comparison)
 
                 # Prompt user in terminal
                 print("\n>>> ACTION REQUIRED <<<")
