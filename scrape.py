@@ -191,24 +191,24 @@ def scrape_marks():
                 page.fill("#usn", usn)
                 print(f"[+] Filled USN: {usn}")
 
-                # Capture captcha image element (document.querySelector("#captcha"))
+                # Capture image element (document.querySelector("#captcha"))
                 page.wait_for_selector("#captcha", timeout=15000)
-                captcha_elem = page.locator("#captcha")
-                captcha_image_path = os.path.join("results", f"captcha_{usn}.png")
-                captcha_elem.screenshot(path=captcha_image_path)
-                print(f"[+] Saved CAPTCHA image to {captcha_image_path}")
+                img_elem = page.locator("#captcha")
+                target_image_path = os.path.join("results", f"img_{usn}.png")
+                img_elem.screenshot(path=target_image_path)
+                print(f"[+] Saved image to {target_image_path}")
 
                 # Pass image path to extract_text_from_image_with_antigravity and print result
-                extracted_captcha = extract_text_from_image_with_antigravity(captcha_image_path)
-                print(f"[+] Extracted CAPTCHA text: {extracted_captcha}")
+                extracted_text = extract_text_from_image_with_antigravity(target_image_path)
+                print(f"[+] Extracted text: {extracted_text}")
 
-                # Prompt user for captcha in terminal
+                # Prompt user in terminal
                 print("\n>>> ACTION REQUIRED <<<")
-                print("1. Enter the Security Code (CAPTCHA) in the open browser.")
+                print("1. Enter the Security Code in the open browser.")
                 print("2. Click 'Result'.")
                 print("Waiting for results table to load...")
 
-                # Auto-focus the captcha box for convenience
+                # Auto-focus the input box for convenience
                 page.focus("#securityCode")
 
                 # Wait for results or summary card to render
