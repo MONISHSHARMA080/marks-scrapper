@@ -3,6 +3,8 @@ import csv
 import signal
 import sys
 import time
+import functools
+import concurrent.futures
 import ddddocr
 from playwright.sync_api import sync_playwright
 try:
@@ -331,6 +333,38 @@ def extract_and_append_data(page, usn: str):
 
     print(f"[+] Appended {len(rows)} subject rows to {CSV_RESULTS_FILE}")
 
+def handle_dialog(dialog_state, dialog):
+    dialog_state["message"] = dialog.message
+    print(f"  [-] Alert intercepted: {dialog.message}")
+    try:
+        dialog.accept()
+    except Exception:
+        pass
+
+def _run_gemini(target_image_path: str) -> str:
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if _GENAI_AVAILABLE and api_key:
+        try:
+            client = genai.Client(api_key=api_key)
+            with open(target_image_path, "rb") as f:
+                img_bytes = f.read()
+            response = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=[
+                    genai_types.Part.from_bytes(data=img_bytes, mime_type="image/png"),
+                    "Extract all text exactly as written in this captcha. Strictly preserve letter capitalization. Reply with ONLY the text."
+                ]
+            )
+            return response.text.strip() if response.text else ""
+        except Exception as e:
+            print(f"  [-] Gemini API error: {e}")
+            return ""
+    else:
+        return ""
+
+def _run_agy(target_image_path: str) -> str:
+    return extract_text_from_image_with_antigravity(target_image_path)
+
 def scrape_marks():
     global _browser, _playwright
 
@@ -358,14 +392,7 @@ def scrape_marks():
 
     # --- SETUP DIALOG INTERCEPTION ---
     dialog_state = {"message": None}
-    def handle_dialog(dialog):
-        dialog_state["message"] = dialog.message
-        print(f"  [-] Alert intercepted: {dialog.message}")
-        try:
-            dialog.accept()
-        except Exception:
-            pass
-    page.on("dialog", handle_dialog)
+    page.on("dialog", functools.partial(handle_dialog, dialog_state))
     # ---------------------------------
 
     for idx, usn in enumerate(usn_list, 1):
@@ -393,47 +420,22 @@ def scrape_marks():
                 img_elem.screenshot(path=target_image_path)
                 print(f"[+] Saved image to {target_image_path}")
 
-                import threading, concurrent.futures
-
-                gemini_result = {"text": None}
-                agy_result    = {"text": None}
-
-                def _run_gemini():
-                    api_key = os.environ.get("GEMINI_API_KEY")
-                    if _GENAI_AVAILABLE and api_key:
-                        try:
-                            client = genai.Client(api_key=api_key)
-                            with open(target_image_path, "rb") as f:
-                                img_bytes = f.read()
-                            response = client.models.generate_content(
-                                model="gemini-2.5-flash",
-                                contents=[
-                                    genai_types.Part.from_bytes(data=img_bytes, mime_type="image/png"),
-                                    "Extract all text exactly as written in this captcha. Strictly preserve letter capitalization. Reply with ONLY the text."
-                                ]
-                            )
-                            gemini_result["text"] = response.text.strip() if response.text else ""
-                        except Exception as e:
-                            print(f"  [-] Gemini API error: {e}")
-                    else:
-                        gemini_result["text"] = ""
-
-                def _run_agy():
-                    agy_result["text"] = extract_text_from_image_with_antigravity(target_image_path)
-
                 # Run Gemini API and agy concurrently
                 with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-                    f_gemini = pool.submit(_run_gemini)
-                    f_agy    = pool.submit(_run_agy)
+                    f_gemini = pool.submit(_run_gemini, target_image_path)
+                    f_agy    = pool.submit(_run_agy, target_image_path)
                     concurrent.futures.wait([f_gemini, f_agy])
+                    
+                    gemini_text = f_gemini.result()
+                    agy_text = f_agy.result()
 
                 print("-" * 40)
-                print(f"  Gemini API      : {gemini_result['text']!r}")
-                print(f"  Antigravity CLI : {agy_result['text']!r}")
+                print(f"  Gemini API      : {gemini_text!r}")
+                print(f"  Antigravity CLI : {agy_text!r}")
                 print("-" * 40 + "\n")
 
                 # Prioritize Pattern A (Antigravity CLI persistent session), then Gemini API
-                extracted_text = agy_result["text"] or gemini_result["text"] 
+                extracted_text = agy_text or gemini_text 
                 
                 # Convert to lowercase since this portal uses lowercase captchas
                 if extracted_text:
