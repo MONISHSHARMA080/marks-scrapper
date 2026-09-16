@@ -7,7 +7,7 @@ from playwright.sync_api import sync_playwright
 
 def extract_text_from_image_with_antigravity(
     image_path: str, 
-    instruction: str = "Extract all text exactly as written. Reply with only the text."
+    instruction: str = "Extract all text exactly as written. Reply with only the text. this image will contian text, and numbers, this is in idea similar to a captcha code but it not that."
 ) -> str:
     """
     Calls the local authenticated Antigravity CLI to read an image
