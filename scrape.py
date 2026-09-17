@@ -471,7 +471,7 @@ async def process_usn(usn, browser, csv_lock, worker_id):
     page.on("dialog", handle_dialog)
 
     success = False
-    for attempt in range(1, 17):
+    for attempt in range(1, 25):
         dialog_state["message"] = None
         if attempt > 1:
             print(f"[Worker {worker_id}] [*] Retry attempt {attempt} for USN: {usn}")
@@ -556,6 +556,24 @@ async def worker(worker_id: int, queue: asyncio.Queue, browser, csv_lock: asynci
         except asyncio.QueueEmpty:
             break
             
+        # Check if we should skip this USN because it already has valid data
+        should_skip = False
+        async with csv_lock:
+            if os.path.exists(CSV_RESULTS_FILE):
+                with open(CSV_RESULTS_FILE, mode="r", encoding="utf-8") as f:
+                    reader = csv.reader(f)
+                    for r in reader:
+                        if r and r[0].strip().lower() == usn.strip().lower():
+                            # If the row doesn't have "NULL" in the name column, it's a valid entry
+                            if len(r) > 1 and r[1] != "NULL":
+                                should_skip = True
+                                break
+
+        if should_skip:
+            print(f"[Worker {worker_id}] [>] Skipping USN: {usn} (already has valid data in CSV)")
+            queue.task_done()
+            continue
+
         print(f"\n[Worker {worker_id}] [*] Processing USN: {usn}")
         try:
             await process_usn(usn, browser, csv_lock, worker_id)
