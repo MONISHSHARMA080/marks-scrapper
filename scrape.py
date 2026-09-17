@@ -17,7 +17,7 @@ except ImportError:
     pass
 
 # Variables for concurrency
-CONCURRENT_WORKERS = 8
+CONCURRENT_WORKERS = 7
 
 
 
@@ -381,8 +381,7 @@ async def extract_and_append_data(page, usn: str, csv_lock: asyncio.Lock):
         const text = document.body.innerText;
         let name = "";
         let branchSem = "";
-        const lines = text.split('
-').map(l => l.trim()).filter(Boolean);
+        const lines = text.split('\\n').map(l => l.trim()).filter(Boolean);
         for (let i = 0; i < lines.length; i++) {
             if (lines[i].toUpperCase().includes('SEARCH AGAIN') && i + 1 < lines.length) {
                 name = lines[i + 1];
@@ -431,19 +430,25 @@ async def extract_and_append_data(page, usn: str, csv_lock: asyncio.Lock):
                     if r[0].strip().lower() != usn.strip().lower():
                         existing_rows.append(r)
 
-        with open(CSV_RESULTS_FILE, mode="w", newline="", encoding="utf-8") as f:
+        temp_file = CSV_RESULTS_FILE + ".tmp"
+        with open(temp_file, mode="w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             for r in existing_rows:
                 writer.writerow(r)
-            for row in rows:
-                writer.writerow([
-                    usn, name, branch_sem, credits_reg, credits_earned, sgpa, cgpa,
-                    row[0] if len(row) > 0 else "", row[1] if len(row) > 1 else "",
-                    row[2] if len(row) > 2 else "", row[3] if len(row) > 3 else "",
-                    row[4] if len(row) > 4 else "", row[5] if len(row) > 5 else "",
-                    row[6] if len(row) > 6 else "", row[7] if len(row) > 7 else "",
-                    row[8] if len(row) > 8 else ""
-                ])
+            if not rows:
+                # If page loaded but no subjects were found, record the student data anyway
+                writer.writerow([usn, name, branch_sem, credits_reg, credits_earned, sgpa, cgpa] + [""] * 9)
+            else:
+                for row in rows:
+                    writer.writerow([
+                        usn, name, branch_sem, credits_reg, credits_earned, sgpa, cgpa,
+                        row[0] if len(row) > 0 else "", row[1] if len(row) > 1 else "",
+                        row[2] if len(row) > 2 else "", row[3] if len(row) > 3 else "",
+                        row[4] if len(row) > 4 else "", row[5] if len(row) > 5 else "",
+                        row[6] if len(row) > 6 else "", row[7] if len(row) > 7 else "",
+                        row[8] if len(row) > 8 else ""
+                    ])
+        os.replace(temp_file, CSV_RESULTS_FILE)
     print(f"[+] Updated {len(rows)} subject rows for {usn} in {CSV_RESULTS_FILE}")
 
 async def append_failed_usn(usn: str, csv_lock: asyncio.Lock):
@@ -456,11 +461,13 @@ async def append_failed_usn(usn: str, csv_lock: asyncio.Lock):
                     if not r: continue
                     if r[0].strip().lower() != usn.strip().lower():
                         existing_rows.append(r)
-        with open(CSV_RESULTS_FILE, mode="w", newline="", encoding="utf-8") as f:
+        temp_file = CSV_RESULTS_FILE + ".tmp"
+        with open(temp_file, mode="w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             for r in existing_rows:
                 writer.writerow(r)
             writer.writerow([usn] + ["NULL"] * 15)
+        os.replace(temp_file, CSV_RESULTS_FILE)
     print(f"[+] Recorded {usn} as NULL in {CSV_RESULTS_FILE}")
 
 def _run_agy(target_image_path: str) -> str:
@@ -511,7 +518,7 @@ async def process_usn(usn, browser, csv_lock, worker_id):
             if extracted_text:
                 await page.fill("#securityCode", extracted_text, timeout=1000)
 
-            await page.wait_for_timeout(5500)
+            await page.wait_for_timeout(2500)
             result_button_selector = "#result_form > div.uk-margin.uk-text-right > button"
             await page.wait_for_selector(result_button_selector, timeout=10000)
             await page.evaluate(f"document.querySelector('{result_button_selector}').click()")
@@ -571,7 +578,7 @@ async def worker(worker_id: int, queue: asyncio.Queue, browser, csv_lock: asynci
         should_skip = False
         async with csv_lock:
             if os.path.exists(CSV_RESULTS_FILE):
-                with open(CSV_RESULTS_FILE, mode="r", encoding="utf-8") as f:
+                with open(CSV_RESULTS_FILE, mode="r", newline="", encoding="utf-8") as f:
                     reader = csv.reader(f)
                     for r in reader:
                         if r and r[0].strip().lower() == usn.strip().lower():
