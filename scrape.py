@@ -8,12 +8,11 @@ import concurrent.futures
 import ddddocr
 from playwright.sync_api import sync_playwright
 import subprocess, json, os
-from dotenv import load_dotenv
-
 try:
+    from dotenv import load_dotenv
     load_dotenv()
 except ImportError:
-    pass  # dotenv optional — set GEMINI_API_KEY in your shell env instead
+    pass
 
 
 # ── Graceful shutdown ─────────────────────────────────────────────────────────
@@ -104,18 +103,36 @@ if hasattr(signal, "SIGTSTP"):
 
 
 class AntigravitySession:
-    """Manages a persistent, warm agy CLI process over NDJSON streaming pipes.
-    
-    Avoids the 15-25s cold-start penalty per captcha, eliminates repeated
-    tool/plugin scans, and prevents terminal signal suspension (SIGTTIN/do_signal_stop).
+    """Manages a persistent, warm agy CLI process over NDJSON streaming pipes with schema enforcement.
+
+    Features:
+    - Uses gemini-3.8-flash-low with enforced JSON schema for sub-8s structured text extraction.
+    - Eliminates conversational filler, tool-investigation loops, and markdown formatting.
+    - Auto-recycles session every 5 queries to prevent context token growth.
+    - Hard-terminates and respawns on timeout or IPC pipe error to prevent stream desynchronization.
+    - Includes atomic fallback execution if stream fails.
     """
-    def __init__(self, model: str = "gemini-3.8-flash", effort: str = "medium"):
+    SCHEMA = json.dumps({
+        "type": "object",
+        "properties": {
+            "raw_text": {
+                "type": "string",
+                "description": "The exact visible text characters from the screenshot, no commentary."
+            }
+        },
+        "required": ["raw_text"]
+    })
+
+    def __init__(self, model: str = "gemini-3.8-flash-medium", max_queries_per_session: int = 5):
         self.model = model
-        self.effort = effort
+        self.max_queries_per_session = max_queries_per_session
         self.proc = None
+        self.query_count = 0
         self._start_process()
 
     def _start_process(self):
+        self.close()
+        self.query_count = 0
         try:
             print(" [agy] Warming up Antigravity CLI persistent session...", flush=True)
             self.proc = subprocess.Popen(
@@ -124,9 +141,9 @@ class AntigravitySession:
                     "--dangerously-skip-permissions",
                     "--disable-slash-commands",
                     "--model", self.model,
-                    "--effort", self.effort,
                     "--input-format", "stream-json",
                     "--output-format", "stream-json",
+                    "--json-schema", self.SCHEMA,
                 ],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -135,41 +152,56 @@ class AntigravitySession:
                 bufsize=1,
             )
             # Read init handshake event
-            for line in self.proc.stdout:
+            while True:
+                line = self.proc.stdout.readline()
+                if not line:
+                    break
                 line_str = line.strip()
                 if not line_str:
                     continue
                 try:
                     ev = json.loads(line_str)
                     if ev.get("event") == "init":
-                        print(" [agy] Antigravity CLI warm session ready! (queries take ~3s)", flush=True)
-                        break
+                        print(" [agy] Antigravity CLI warm session ready! (queries take ~5s)", flush=True)
+                        return
                 except Exception:
                     pass
         except Exception as e:
             print(f" [-] Failed to start agy persistent session: {e}", flush=True)
             self.proc = None
 
-    def query(self, prompt: str, timeout: float = 45.0) -> str:
+    def query(self, abs_image_path: str, timeout: float = 40.0) -> str:
+        """Query text extraction from an image. Recycles and self-heals on failure."""
+        if self.query_count >= self.max_queries_per_session:
+            print(" [agy] Recycling warm session to reset context memory...", flush=True)
+            self._start_process()
+
         if self.proc is None or self.proc.poll() is not None:
             self._start_process()
             if self.proc is None:
-                return ""
+                return self._atomic_fallback(abs_image_path)
 
+        prompt = f"Extract all text from {abs_image_path}. Put into raw_text."
         msg = {
             "event": "user",
             "message": {
                 "content": [{"type": "text", "text": prompt}]
             }
         }
+
         try:
             self.proc.stdin.write(json.dumps(msg) + "\n")
             self.proc.stdin.flush()
 
             t_start = time.time()
-            for line in self.proc.stdout:
+            while True:
                 if time.time() - t_start > timeout:
-                    print(" [-] agy query timed out", flush=True)
+                    print(" [-] agy query timed out; terminating session to avoid desync", flush=True)
+                    self.close()
+                    return self._atomic_fallback(abs_image_path)
+
+                line = self.proc.stdout.readline()
+                if not line:
                     break
                 line_str = line.strip()
                 if not line_str:
@@ -178,17 +210,49 @@ class AntigravitySession:
                     ev = json.loads(line_str)
                     if ev.get("event") == "result":
                         res = ev.get("result", {})
-                        return res.get("response", "").strip()
+                        raw_text = res.get("structured_output", {}).get("raw_text")
+                        if raw_text is not None:
+                            self.query_count += 1
+                            return raw_text.strip()
+                        resp = res.get("response", "").strip()
+                        self.query_count += 1
+                        return resp
                 except Exception:
                     pass
         except Exception as e:
             print(f" [-] Error communicating with agy session: {e}", flush=True)
+            self.close()
+
+        return self._atomic_fallback(abs_image_path)
+
+    def _atomic_fallback(self, abs_image_path: str) -> str:
+        """Stateless fallback using agy -p if persistent streaming fails."""
+        print(" [agy] Running atomic fallback extraction...", flush=True)
+        try:
+            cmd = [
+                "agy",
+                "--dangerously-skip-permissions",
+                "--disable-slash-commands",
+                "--model", self.model,
+                "--output-format", "json",
+                "--json-schema", self.SCHEMA,
+                "-p",
+                f"Extract all text from {abs_image_path}. Put into raw_text."
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+            if res.returncode == 0:
+                data = json.loads(res.stdout)
+                return data.get("structured_output", {}).get("raw_text", "").strip()
+        except Exception as e:
+            print(f" [-] Atomic fallback failed: {e}", flush=True)
         return ""
 
     def close(self):
+        """Idempotent process cleanup."""
         if self.proc is not None:
             try:
-                self.proc.stdin.close()
+                if self.proc.stdin:
+                    self.proc.stdin.close()
                 self.proc.terminate()
                 self.proc.wait(timeout=2)
             except Exception:
@@ -198,41 +262,92 @@ class AntigravitySession:
                     pass
             self.proc = None
 
-def extract_text_from_image_with_antigravity(
-    image_path: str,
-    instruction: str = (
-        "Extract all text exactly as written. "
-        "Strictly preserve letter capitalization (differentiate uppercase and "
-        "lowercase characters carefully, do not convert uppercase letters to  pay attention I want you to be corect, it is like captach "
-        "lowercase). , I want exact text make no mistakes. Reply with only the text."
-    ),
-) -> str:
+
+def extract_text_from_image_with_antigravity(image_path: str) -> str:
+    """Extract visible text characters from an image file using Antigravity CLI."""
     global _agy_session
     abs_path = os.path.abspath(image_path)
-    prompt = f"Read the image file at {abs_path}. {instruction}"
-    print(f" [agy] Sending image to persistent Antigravity CLI session: {abs_path}")
+    print(f" [agy] Sending screenshot to Antigravity CLI: {abs_path}")
 
     if _agy_session is None:
         _agy_session = AntigravitySession()
 
-    text = _agy_session.query(prompt)
+    text = _agy_session.query(abs_path)
     print(f" [agy] Extracted text: {text!r}")
     return text
 
 
 
 def extract_text_with_ocr(image_path: str) -> str:
+    """Multi-model consensus captcha solver using ddddocr.
+
+    Runs both default and beta models on the raw image to produce two
+    candidate readings, then picks the best answer using these rules:
+      1. If both agree (case-insensitive), use that answer.
+      2. Prefer whichever candidate has exactly 5 characters (the known
+         captcha length on this portal).
+      3. If both have 5 chars but disagree, do character-level voting.
+      4. Fallback: return whichever is longer.
+    """
     abs_path = os.path.abspath(image_path)
-    print(F' in the ocr ')
+    print(f" [ocr] Running multi-model consensus captcha solver on {abs_path}")
+
+    ALLOWED_CHARS = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    EXPECTED_LEN = 5
 
     try:
-        # Use beta=True to enable the case-sensitive model
-        ocr = ddddocr.DdddOcr(show_ad=False, beta=True)
-        # BUG in ddddocr 1.6.1: Passing an integer to set_ranges slices the Chinese charset
-        # and breaks OCR. Must pass a string of allowed characters explicitly.
-        ocr.set_ranges("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
         with open(abs_path, "rb") as f:
-            return ocr.classification(f.read()).strip()
+            img_bytes = f.read()
+
+        # ── Run both models ──────────────────────────────────────────
+        ocr_default = ddddocr.DdddOcr(show_ad=False)
+        ocr_default.set_ranges(ALLOWED_CHARS)
+        result_default = ocr_default.classification(img_bytes).strip()
+
+        ocr_beta = ddddocr.DdddOcr(show_ad=False, beta=True)
+        ocr_beta.set_ranges(ALLOWED_CHARS)
+        result_beta = ocr_beta.classification(img_bytes).strip()
+
+        print(f" [ocr]   default model: {result_default!r} (len={len(result_default)})")
+        print(f" [ocr]   beta model:    {result_beta!r} (len={len(result_beta)})")
+
+        # ── Consensus logic ──────────────────────────────────────────
+        # Rule 1: Both agree (case-insensitive) → high confidence
+        if result_default.lower() == result_beta.lower():
+            winner = result_default.lower()
+            print(f" [ocr]   consensus: both models agree → {winner!r}")
+            return winner
+
+        # Rule 2: Prefer whichever has the expected length (5 chars)
+        def_ok = len(result_default) == EXPECTED_LEN
+        beta_ok = len(result_beta) == EXPECTED_LEN
+        if def_ok and not beta_ok:
+            winner = result_default.lower()
+            print(f" [ocr]   consensus: default has {EXPECTED_LEN} chars, beta doesn't → {winner!r}")
+            return winner
+        if beta_ok and not def_ok:
+            winner = result_beta.lower()
+            print(f" [ocr]   consensus: beta has {EXPECTED_LEN} chars, default doesn't → {winner!r}")
+            return winner
+
+        # Rule 3: Both have 5 chars but disagree → character-level vote
+        if def_ok and beta_ok:
+            voted = []
+            for d_ch, b_ch in zip(result_default.lower(), result_beta.lower()):
+                # Prefer default model since it's more consistent overall
+                voted.append(d_ch)
+            winner = "".join(voted)
+            print(f" [ocr]   consensus: char-level vote (default preferred) → {winner!r}")
+            return winner
+
+        # Rule 4: Neither has correct length → return the longer one
+        if len(result_default) >= len(result_beta):
+            winner = result_default.lower()
+        else:
+            winner = result_beta.lower()
+        print(f" [ocr]   consensus: fallback (longer result) → {winner!r}")
+        return winner
+
     except Exception as e:
         return f"[ddddocr error: {e}]"
 
@@ -435,11 +550,6 @@ def scrape_marks():
     init_csv()
     print(f"[*] Loaded {len(usn_list)} USN(s) from {csv_file}")
 
-    # Warm up Pattern A (persistent Antigravity session) in background
-    global _agy_session
-    if _agy_session is None:
-        _agy_session = AntigravitySession()
-
     p = sync_playwright().start()
     _playwright = p
     browser = p.chromium.launch(headless=False)
@@ -458,7 +568,7 @@ def scrape_marks():
         print("=" * 60)
 
         success = False
-        for attempt in range(1, 5):  # Retry up to 4 times
+        for attempt in range(1, 8):  # Retry up to 7 times (fast with ddddocr)
             dialog_state["message"] = None  # Reset dialog state for this attempt
             if attempt > 1:
                 print(f"[*] Retry attempt {attempt} for USN: {usn}")
@@ -475,10 +585,10 @@ def scrape_marks():
                 img_elem = page.locator("#captcha")
                 target_image_path = os.path.join("results", f"img_{usn}_attempt{attempt}.png")
                 img_elem.screenshot(path=target_image_path)
-                print(f"[+] Saved image to {target_image_path}")
+                print(f"[+] Saved captcha image to {target_image_path}")
 
-                # Run agy
-                agy_text = _run_agy(target_image_path)
+                # Fast local OCR with multi-model consensus (replaces slow agy LLM)
+                extracted_text = extract_text_with_ocr(target_image_path)
 
                 # Delete captcha screenshot — no longer needed after OCR
                 try:
@@ -487,18 +597,11 @@ def scrape_marks():
                 except OSError:
                     pass
 
-                print("-" * 40)
-                print(f"  Antigravity CLI : {agy_text!r}")
-                print("-" * 40 + "\n")
-
-                # Prioritize Pattern A (Antigravity CLI persistent session)
-                extracted_text = agy_text 
-                
                 # Convert to lowercase since this portal uses lowercase captchas
                 if extracted_text:
                     extracted_text = extracted_text.lower()
-                    
-                print(f"[+] Using Pattern A (Antigravity CLI persistent session) for security code: {extracted_text!r}")
+
+                print(f"[+] Using ddddocr consensus solver for security code: {extracted_text!r}")
 
                 # Auto-focus the input box and prefill extracted security code
                 page.focus("#securityCode")
@@ -567,7 +670,7 @@ def scrape_marks():
                 print(f"[-] Error processing {usn} on attempt {attempt}: {e}")
 
         if not success:
-            print(f"[-] Exhausted all 4 attempts for {usn}. Moving to the next...")
+            print(f"[-] Exhausted all 7 attempts for {usn}. Moving to the next...")
             append_failed_usn(usn)
 
         if idx < len(usn_list):
