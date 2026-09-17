@@ -109,7 +109,7 @@ class AntigravitySession:
     Avoids the 15-25s cold-start penalty per captcha, eliminates repeated
     tool/plugin scans, and prevents terminal signal suspension (SIGTTIN/do_signal_stop).
     """
-    def __init__(self, model: str = "gemini-3.7-flash", effort: str = "medium"):
+    def __init__(self, model: str = "gemini-3.8-flash", effort: str = "medium"):
         self.model = model
         self.effort = effort
         self.proc = None
@@ -203,8 +203,8 @@ def extract_text_from_image_with_antigravity(
     instruction: str = (
         "Extract all text exactly as written. "
         "Strictly preserve letter capitalization (differentiate uppercase and "
-        "lowercase characters carefully, do not convert uppercase letters to "
-        "lowercase). this is a captcha make sure you think a little, I want exact text make no mistakes. Reply with only the text."
+        "lowercase characters carefully, do not convert uppercase letters to  pay attention I want you to be corect, it is like captach "
+        "lowercase). , I want exact text make no mistakes. Reply with only the text."
     ),
 ) -> str:
     global _agy_session
