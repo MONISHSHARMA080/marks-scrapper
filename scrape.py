@@ -455,100 +455,114 @@ async def append_failed_usn(usn: str, csv_lock: asyncio.Lock):
 def _run_agy(target_image_path: str) -> str:
     return extract_text_from_image_with_antigravity(target_image_path)
 
-async def process_usn(usn, browser, semaphore, csv_lock):
-    async with semaphore:
-        context = await browser.new_context(ignore_https_errors=True)
-        page = await context.new_page()
+async def process_usn(usn, browser, csv_lock, worker_id):
+    context = await browser.new_context(ignore_https_errors=True)
+    page = await context.new_page()
 
-        dialog_state = {"message": None}
-        async def handle_dialog(dialog):
-            dialog_state["message"] = dialog.message
-            print(f"  [-] Alert intercepted for {usn}: {dialog.message}")
+    dialog_state = {"message": None}
+    async def handle_dialog(dialog):
+        dialog_state["message"] = dialog.message
+        print(f"  [Worker {worker_id}] [-] Alert intercepted for {usn}: {dialog.message}")
+        try:
+            await dialog.accept()
+        except Exception:
+            pass
+
+    page.on("dialog", handle_dialog)
+
+    success = False
+    for attempt in range(1, 17):
+        dialog_state["message"] = None
+        if attempt > 1:
+            print(f"[Worker {worker_id}] [*] Retry attempt {attempt} for USN: {usn}")
+
+        try:
+            await page.goto(URL, wait_until="domcontentloaded")
+            await page.wait_for_selector("#usn", timeout=15000)
+            await page.fill("#usn", usn)
+            print(f"[Worker {worker_id}] [+] Filled USN: {usn}")
+
+            await page.wait_for_selector("#captcha", timeout=15000)
+            img_elem = page.locator("#captcha")
+            target_image_path = os.path.join("results", f"img_{usn}_attempt{attempt}.png")
+            await img_elem.screenshot(path=target_image_path)
+            print(f"[Worker {worker_id}] [+] Saved captcha image to {target_image_path}")
+
+            extracted_text = await asyncio.to_thread(extract_text_with_ocr, target_image_path)
+
             try:
-                await dialog.accept()
-            except Exception:
+                os.remove(target_image_path)
+            except OSError:
                 pass
 
-        page.on("dialog", handle_dialog)
+            print(f"[Worker {worker_id}] [+] Using ddddocr consensus solver for security code: {extracted_text!r}")
+            await page.focus("#securityCode")
+            if extracted_text:
+                await page.fill("#securityCode", extracted_text, timeout=1000)
 
-        success = False
-        for attempt in range(1, 17):
-            dialog_state["message"] = None
-            if attempt > 1:
-                print(f"[*] Retry attempt {attempt} for USN: {usn}")
+            await page.wait_for_timeout(5500)
+            result_button_selector = "#result_form > div.uk-margin.uk-text-right > button"
+            await page.wait_for_selector(result_button_selector, timeout=10000)
+            await page.evaluate(f"document.querySelector('{result_button_selector}').click()")
 
+            print(f"[Worker {worker_id}] Waiting for results table to load for USN: {usn}...")
+            await page.wait_for_timeout(2500)
+            
+            if dialog_state["message"]:
+                print(f"[Worker {worker_id}] [-] Form rejected with alert for {usn}: {dialog_state['message']}. Retrying...")
+                continue
+                
             try:
-                await page.goto(URL, wait_until="domcontentloaded")
-                await page.wait_for_selector("#usn", timeout=15000)
-                await page.fill("#usn", usn)
-                print(f"[+] Filled USN: {usn}")
-
-                await page.wait_for_selector("#captcha", timeout=15000)
-                img_elem = page.locator("#captcha")
-                target_image_path = os.path.join("results", f"img_{usn}_attempt{attempt}.png")
-                await img_elem.screenshot(path=target_image_path)
-                print(f"[+] Saved captcha image to {target_image_path}")
-
-                extracted_text = await asyncio.to_thread(extract_text_with_ocr, target_image_path)
-
-                try:
-                    os.remove(target_image_path)
-                except OSError:
-                    pass
-
-                print(f"[+] Using ddddocr consensus solver for security code: {extracted_text!r}")
-                await page.focus("#securityCode")
-                if extracted_text:
-                    await page.fill("#securityCode", extracted_text, timeout=1000)
-
-                await page.wait_for_timeout(5500)
-                result_button_selector = "#result_form > div.uk-margin.uk-text-right > button"
-                await page.wait_for_selector(result_button_selector, timeout=10000)
-                await page.evaluate(f"document.querySelector('{result_button_selector}').click()")
-
-                print(f"Waiting for results table to load for USN: {usn}...")
-                await page.wait_for_timeout(2500)
-                
-                if dialog_state["message"]:
-                    print(f"[-] Form rejected with alert for {usn}: {dialog_state['message']}. Retrying...")
-                    continue
-                    
-                try:
-                    await page.wait_for_selector("table, .cn-result-card", timeout=15000)
-                except Exception as e:
-                    if not await page.locator("table, .cn-result-card").count():
-                        print(f"[-] Results table didn't load for {usn} (captcha might failed). Retrying...")
-                        continue
-                    else:
-                        raise e
-
-                print(f"[+] Results loaded for {usn}!")
-                await page.wait_for_timeout(700)
-
-                details_link_selector = "body > div.uk-container > div.uk-padding-small.cn-result-card.uk-margin-small-top.uk-margin-medium-bottom > div > div:nth-child(2) > div > div.uk-text-right.cnv-align > a"
-                try:
-                    await page.wait_for_selector(details_link_selector, timeout=10000)
-                    async with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
-                        await page.click(details_link_selector)
-                    await page.wait_for_timeout(1500)
-                except Exception as link_err:
-                    print(f"[-] Notice: Could not click detail link for {usn}: {link_err}")
-
-                await extract_and_append_data(page, usn, csv_lock)
-                result_screenshot_path = os.path.join("results", f"img_{usn}.png")
-                await page.screenshot(path=result_screenshot_path, full_page=True)
-                
-                success = True
-                break
-
+                await page.wait_for_selector("table, .cn-result-card", timeout=15000)
             except Exception as e:
-                print(f"[-] Error processing {usn} on attempt {attempt}: {e}")
+                if not await page.locator("table, .cn-result-card").count():
+                    print(f"[Worker {worker_id}] [-] Results table didn't load for {usn} (captcha might failed). Retrying...")
+                    continue
+                else:
+                    raise e
 
-        if not success:
-            print(f"[-] Exhausted all attempts for {usn}.")
-            await append_failed_usn(usn, csv_lock)
+            print(f"[Worker {worker_id}] [+] Results loaded for {usn}!")
+            await page.wait_for_timeout(700)
 
-        await context.close()
+            details_link_selector = "body > div.uk-container > div.uk-padding-small.cn-result-card.uk-margin-small-top.uk-margin-medium-bottom > div > div:nth-child(2) > div > div.uk-text-right.cnv-align > a"
+            try:
+                await page.wait_for_selector(details_link_selector, timeout=10000)
+                async with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
+                    await page.click(details_link_selector)
+                await page.wait_for_timeout(1500)
+            except Exception as link_err:
+                print(f"[Worker {worker_id}] [-] Notice: Could not click detail link for {usn}: {link_err}")
+
+            await extract_and_append_data(page, usn, csv_lock)
+            result_screenshot_path = os.path.join("results", f"img_{usn}.png")
+            await page.screenshot(path=result_screenshot_path, full_page=True)
+            
+            success = True
+            break
+
+        except Exception as e:
+            print(f"[Worker {worker_id}] [-] Error processing {usn} on attempt {attempt}: {e}")
+
+    if not success:
+        print(f"[Worker {worker_id}] [-] Exhausted all attempts for {usn}.")
+        await append_failed_usn(usn, csv_lock)
+
+    await context.close()
+
+async def worker(worker_id: int, queue: asyncio.Queue, browser, csv_lock: asyncio.Lock):
+    while True:
+        try:
+            usn = queue.get_nowait()
+        except asyncio.QueueEmpty:
+            break
+            
+        print(f"\n[Worker {worker_id}] [*] Processing USN: {usn}")
+        try:
+            await process_usn(usn, browser, csv_lock, worker_id)
+        except Exception as e:
+            print(f"[Worker {worker_id}] [-] Unhandled error on {usn}: {e}")
+        finally:
+            queue.task_done()
 
 async def scrape_marks():
     csv_file = sys.argv[1] if len(sys.argv) > 1 else "usns.csv"
@@ -560,18 +574,21 @@ async def scrape_marks():
 
     init_csv()
     print(f"[*] Loaded {len(usn_list)} USN(s) from {csv_file}")
-    print(f"[*] Starting concurrent processing with {CONCURRENT_WORKERS} coroutines")
+    print(f"[*] Starting {CONCURRENT_WORKERS} worker coroutines")
+
+    queue = asyncio.Queue()
+    for usn in usn_list:
+        queue.put_nowait(usn)
 
     csv_lock = asyncio.Lock()
-    semaphore = asyncio.Semaphore(CONCURRENT_WORKERS)
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=False)
-        tasks = []
-        for usn in usn_list:
-            tasks.append(asyncio.create_task(process_usn(usn, browser, semaphore, csv_lock)))
+        workers = []
+        for i in range(CONCURRENT_WORKERS):
+            workers.append(asyncio.create_task(worker(i+1, queue, browser, csv_lock)))
             
-        await asyncio.gather(*tasks)
+        await queue.join()
 
     print("\n[*] Finished processing all USNs.")
     _cleanup()
