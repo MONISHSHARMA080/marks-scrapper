@@ -568,7 +568,7 @@ def scrape_marks():
         print("=" * 60)
 
         success = False
-        for attempt in range(1, 8):  # Retry up to 7 times (fast with ddddocr)
+        for attempt in range(1, 10):  # Retry up to 7 times (fast with ddddocr)
             dialog_state["message"] = None  # Reset dialog state for this attempt
             if attempt > 1:
                 print(f"[*] Retry attempt {attempt} for USN: {usn}")
@@ -608,9 +608,10 @@ def scrape_marks():
                 if extracted_text:
                     page.fill("#securityCode", extracted_text, timeout=1000)
 
+                page.wait_for_timeout(5500)
                 # Click Result button
                 result_button_selector = "#result_form > div.uk-margin.uk-text-right > button"
-                print(f"[*] Clicking Result button: {result_button_selector}")
+                print(f"[*] Clicking Result button")
                 page.wait_for_selector(result_button_selector, timeout=10000)
                 
                 # Click using JavaScript to ensure it fires reliably
@@ -619,7 +620,7 @@ def scrape_marks():
                 print("Waiting for results table to load (or page to change)...")
                 
                 # Wait briefly to allow any dialogs to appear
-                page.wait_for_timeout(1500)
+                page.wait_for_timeout(2500)
                 
                 if dialog_state["message"]:
                     print(f"[-] Form rejected with alert: {dialog_state['message']}. Retrying...")
