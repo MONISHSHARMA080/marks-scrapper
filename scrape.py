@@ -328,7 +328,7 @@ def extract_text_with_ocr(image_path: str) -> str:
 
 
 
-URL = "https://rnsit-results.contineo.in"
+URL = "https://rnsit-results.contineo.in:4041"
 CSV_RESULTS_FILE = os.path.join("results", "results.csv")
 
 CSV_HEADERS = [
@@ -612,7 +612,10 @@ async def scrape_marks():
     csv_lock = asyncio.Lock()
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=False)
+        browser = await p.chromium.launch(
+            headless=False,
+            proxy={"server": "socks5://127.0.0.1:4000"}
+        )
         workers = []
         for i in range(CONCURRENT_WORKERS):
             workers.append(asyncio.create_task(worker(i+1, queue, browser, csv_lock)))
