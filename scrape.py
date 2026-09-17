@@ -5,45 +5,28 @@ import sys
 import time
 import functools
 import concurrent.futures
+import asyncio
 import ddddocr
-from playwright.sync_api import sync_playwright
+from playwright.async_api import async_playwright
 import subprocess, json, os
+
 try:
     from dotenv import load_dotenv
     load_dotenv()
 except ImportError:
     pass
 
+# Variables for concurrency
+CONCURRENT_WORKERS = 8
+
+
 
 # ── Graceful shutdown ─────────────────────────────────────────────────────────
-# Holds the active Playwright browser instance and persistent agy session.
-_browser   = None
-_playwright = None
 _agy_session = None
-_shutting_down = False  # ensures _cleanup() is idempotent across atexit + signals
-
-
-def _close_in_thread(fn, label: str, timeout: float = 5.0):
-    """Run a blocking close() call in a daemon thread with a timeout.
-
-    Playwright's browser.close() and playwright.stop() can hang if the
-    browser process is frozen. Running them off the main thread lets us
-    move on after `timeout` seconds instead of blocking forever.
-    """
-    import threading
-    t = threading.Thread(target=fn, daemon=True, name=f"cleanup-{label}")
-    t.start()
-    t.join(timeout=timeout)
-    if t.is_alive():
-        print(f"[cleanup] Warning: {label} did not finish within {timeout}s — continuing anyway.", flush=True)
-
+_shutting_down = False
 
 def _cleanup():
-    """Release all resources: agy subprocess, Playwright browser, and runtime.
-
-    Safe to call multiple times; only the first call does any work.
-    """
-    global _browser, _playwright, _agy_session, _shutting_down
+    global _agy_session, _shutting_down
     if _shutting_down:
         return
     _shutting_down = True
@@ -56,43 +39,18 @@ def _cleanup():
             pass
         _agy_session = None
 
-    if _browser is not None:
-        print("[cleanup] Closing browser…", flush=True)
-        browser = _browser
-        _browser = None
-        _close_in_thread(browser.close, "browser")
-
-    if _playwright is not None:
-        print("[cleanup] Closing Playwright…", flush=True)
-        pw = _playwright
-        _playwright = None
-        _close_in_thread(pw.stop, "playwright")
-
-
 def _handle_exit_signal(signum, frame):
-    """SIGINT / SIGTERM: clean up and exit."""
     sig_name = signal.Signals(signum).name
     print(f"\n[cleanup] Received {sig_name}. Shutting down…", flush=True)
     _cleanup()
     sys.exit(0)
 
-
 def _handle_sigtstp(signum, frame):
-    """SIGTSTP (Ctrl-Z): clean up, then actually suspend the process.
-
-    Re-raising SIGTSTP after restoring the default handler lets the terminal
-    do the right thing (suspend us). Without this, catching the signal and
-    calling sys.exit() fights the terminal on every subsequent Ctrl-Z.
-    After a `fg` resume, SIGTSTP is re-registered so Ctrl-Z still works.
-    """
     print("\n[cleanup] Received SIGTSTP. Cleaning up before suspend…", flush=True)
     _cleanup()
-    # Restore default and re-raise so the OS actually suspends the process.
     signal.signal(signal.SIGTSTP, signal.SIG_DFL)
     os.kill(os.getpid(), signal.SIGTSTP)
-    # Re-register after the process resumes (SIGCONT received).
     signal.signal(signal.SIGTSTP, _handle_sigtstp)
-
 
 atexit.register(_cleanup)
 signal.signal(signal.SIGINT,  _handle_exit_signal)
@@ -406,15 +364,14 @@ def init_csv():
             writer = csv.writer(f)
             writer.writerow(CSV_HEADERS)
 
-def extract_and_append_data(page, usn: str):
-    # Extract student info, SGPA, CGPA, and table rows using page evaluation
-    data = page.evaluate("""() => {
+
+async def extract_and_append_data(page, usn: str, csv_lock: asyncio.Lock):
+    data = await page.evaluate("""() => {
         const text = document.body.innerText;
-        
-        // Extract student name and branch/sem from banner
         let name = "";
         let branchSem = "";
-        const lines = text.split('\\n').map(l => l.trim()).filter(Boolean);
+        const lines = text.split('
+').map(l => l.trim()).filter(Boolean);
         for (let i = 0; i < lines.length; i++) {
             if (lines[i].toUpperCase().includes('SEARCH AGAIN') && i + 1 < lines.length) {
                 name = lines[i + 1];
@@ -423,19 +380,14 @@ def extract_and_append_data(page, usn: str):
                 branchSem = lines[i];
             }
         }
-
-        // Extract Summary cards
         const getValAfter = (label) => {
             const idx = lines.findIndex(l => l.toLowerCase() === label.toLowerCase());
             return idx !== -1 && idx + 1 < lines.length ? lines[idx + 1] : "";
         };
-
         const creditsRegistered = getValAfter("Credits Registered");
         const creditsEarned = getValAfter("Credits Earned");
         const sgpa = getValAfter("SGPA");
         const cgpa = getValAfter("CGPA");
-
-        // Extract Courses table
         const rows = [];
         const tables = document.querySelectorAll("table");
         for (const tbl of tables) {
@@ -447,19 +399,9 @@ def extract_and_append_data(page, usn: str):
                 }
             }
         }
-
-        return {
-            name,
-            branchSem,
-            creditsRegistered,
-            creditsEarned,
-            sgpa,
-            cgpa,
-            rows
-        };
+        return { name, branchSem, creditsRegistered, creditsEarned, sgpa, cgpa, rows };
     }""")
 
-    # Append extracted records to CSV
     name = data.get("name", "")
     branch_sem = data.get("branchSem", "")
     credits_reg = data.get("creditsRegistered", "")
@@ -468,84 +410,147 @@ def extract_and_append_data(page, usn: str):
     cgpa = data.get("cgpa", "")
     rows = data.get("rows", [])
 
-    # Read existing rows and filter out the current USN to avoid duplicates
-    existing_rows = []
-    if os.path.exists(CSV_RESULTS_FILE):
-        with open(CSV_RESULTS_FILE, mode="r", newline="", encoding="utf-8") as f:
-            reader = csv.reader(f)
-            for r in reader:
-                if not r:
-                    continue
-                # Keep the row if it's not the current USN
-                if r[0].strip().lower() != usn.strip().lower():
-                    existing_rows.append(r)
+    async with csv_lock:
+        existing_rows = []
+        if os.path.exists(CSV_RESULTS_FILE):
+            with open(CSV_RESULTS_FILE, mode="r", newline="", encoding="utf-8") as f:
+                reader = csv.reader(f)
+                for r in reader:
+                    if not r: continue
+                    if r[0].strip().lower() != usn.strip().lower():
+                        existing_rows.append(r)
 
-    # Write back all other rows and then append the new ones for this USN
-    with open(CSV_RESULTS_FILE, mode="w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        for r in existing_rows:
-            writer.writerow(r)
-            
-        for row in rows:
-            # COURSE CODE, COURSE NAME, CIE, SEE, TOTAL, CREDITS REG, CREDITS EARNED, GRADE POINT, GRADE
-            writer.writerow([
-                usn,
-                name,
-                branch_sem,
-                credits_reg,
-                credits_earned,
-                sgpa,
-                cgpa,
-                row[0] if len(row) > 0 else "",
-                row[1] if len(row) > 1 else "",
-                row[2] if len(row) > 2 else "",
-                row[3] if len(row) > 3 else "",
-                row[4] if len(row) > 4 else "",
-                row[5] if len(row) > 5 else "",
-                row[6] if len(row) > 6 else "",
-                row[7] if len(row) > 7 else "",
-                row[8] if len(row) > 8 else ""
-            ])
-
+        with open(CSV_RESULTS_FILE, mode="w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            for r in existing_rows:
+                writer.writerow(r)
+            for row in rows:
+                writer.writerow([
+                    usn, name, branch_sem, credits_reg, credits_earned, sgpa, cgpa,
+                    row[0] if len(row) > 0 else "", row[1] if len(row) > 1 else "",
+                    row[2] if len(row) > 2 else "", row[3] if len(row) > 3 else "",
+                    row[4] if len(row) > 4 else "", row[5] if len(row) > 5 else "",
+                    row[6] if len(row) > 6 else "", row[7] if len(row) > 7 else "",
+                    row[8] if len(row) > 8 else ""
+                ])
     print(f"[+] Updated {len(rows)} subject rows for {usn} in {CSV_RESULTS_FILE}")
 
-def append_failed_usn(usn: str):
-    existing_rows = []
-    if os.path.exists(CSV_RESULTS_FILE):
-        with open(CSV_RESULTS_FILE, mode="r", newline="", encoding="utf-8") as f:
-            reader = csv.reader(f)
-            for r in reader:
-                if not r:
-                    continue
-                # Keep the row if it's not the current USN
-                if r[0].strip().lower() != usn.strip().lower():
-                    existing_rows.append(r)
-
-    # Write back all other rows and then append the NULL row for this USN
-    with open(CSV_RESULTS_FILE, mode="w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        for r in existing_rows:
-            writer.writerow(r)
-            
-        writer.writerow([usn] + ["NULL"] * 15)
-
+async def append_failed_usn(usn: str, csv_lock: asyncio.Lock):
+    async with csv_lock:
+        existing_rows = []
+        if os.path.exists(CSV_RESULTS_FILE):
+            with open(CSV_RESULTS_FILE, mode="r", newline="", encoding="utf-8") as f:
+                reader = csv.reader(f)
+                for r in reader:
+                    if not r: continue
+                    if r[0].strip().lower() != usn.strip().lower():
+                        existing_rows.append(r)
+        with open(CSV_RESULTS_FILE, mode="w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            for r in existing_rows:
+                writer.writerow(r)
+            writer.writerow([usn] + ["NULL"] * 15)
     print(f"[+] Recorded {usn} as NULL in {CSV_RESULTS_FILE}")
-
-def handle_dialog(dialog_state, dialog):
-    dialog_state["message"] = dialog.message
-    print(f"  [-] Alert intercepted: {dialog.message}")
-    try:
-        dialog.accept()
-    except Exception:
-        pass
-
 
 def _run_agy(target_image_path: str) -> str:
     return extract_text_from_image_with_antigravity(target_image_path)
 
-def scrape_marks():
-    global _browser, _playwright
+async def process_usn(usn, browser, semaphore, csv_lock):
+    async with semaphore:
+        context = await browser.new_context(ignore_https_errors=True)
+        page = await context.new_page()
 
+        dialog_state = {"message": None}
+        async def handle_dialog(dialog):
+            dialog_state["message"] = dialog.message
+            print(f"  [-] Alert intercepted for {usn}: {dialog.message}")
+            try:
+                await dialog.accept()
+            except Exception:
+                pass
+
+        page.on("dialog", handle_dialog)
+
+        success = False
+        for attempt in range(1, 17):
+            dialog_state["message"] = None
+            if attempt > 1:
+                print(f"[*] Retry attempt {attempt} for USN: {usn}")
+
+            try:
+                await page.goto(URL, wait_until="domcontentloaded")
+                await page.wait_for_selector("#usn", timeout=15000)
+                await page.fill("#usn", usn)
+                print(f"[+] Filled USN: {usn}")
+
+                await page.wait_for_selector("#captcha", timeout=15000)
+                img_elem = page.locator("#captcha")
+                target_image_path = os.path.join("results", f"img_{usn}_attempt{attempt}.png")
+                await img_elem.screenshot(path=target_image_path)
+                print(f"[+] Saved captcha image to {target_image_path}")
+
+                extracted_text = await asyncio.to_thread(extract_text_with_ocr, target_image_path)
+
+                try:
+                    os.remove(target_image_path)
+                except OSError:
+                    pass
+
+                print(f"[+] Using ddddocr consensus solver for security code: {extracted_text!r}")
+                await page.focus("#securityCode")
+                if extracted_text:
+                    await page.fill("#securityCode", extracted_text, timeout=1000)
+
+                await page.wait_for_timeout(5500)
+                result_button_selector = "#result_form > div.uk-margin.uk-text-right > button"
+                await page.wait_for_selector(result_button_selector, timeout=10000)
+                await page.evaluate(f"document.querySelector('{result_button_selector}').click()")
+
+                print(f"Waiting for results table to load for USN: {usn}...")
+                await page.wait_for_timeout(2500)
+                
+                if dialog_state["message"]:
+                    print(f"[-] Form rejected with alert for {usn}: {dialog_state['message']}. Retrying...")
+                    continue
+                    
+                try:
+                    await page.wait_for_selector("table, .cn-result-card", timeout=15000)
+                except Exception as e:
+                    if not await page.locator("table, .cn-result-card").count():
+                        print(f"[-] Results table didn't load for {usn} (captcha might failed). Retrying...")
+                        continue
+                    else:
+                        raise e
+
+                print(f"[+] Results loaded for {usn}!")
+                await page.wait_for_timeout(700)
+
+                details_link_selector = "body > div.uk-container > div.uk-padding-small.cn-result-card.uk-margin-small-top.uk-margin-medium-bottom > div > div:nth-child(2) > div > div.uk-text-right.cnv-align > a"
+                try:
+                    await page.wait_for_selector(details_link_selector, timeout=10000)
+                    async with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
+                        await page.click(details_link_selector)
+                    await page.wait_for_timeout(1500)
+                except Exception as link_err:
+                    print(f"[-] Notice: Could not click detail link for {usn}: {link_err}")
+
+                await extract_and_append_data(page, usn, csv_lock)
+                result_screenshot_path = os.path.join("results", f"img_{usn}.png")
+                await page.screenshot(path=result_screenshot_path, full_page=True)
+                
+                success = True
+                break
+
+            except Exception as e:
+                print(f"[-] Error processing {usn} on attempt {attempt}: {e}")
+
+        if not success:
+            print(f"[-] Exhausted all attempts for {usn}.")
+            await append_failed_usn(usn, csv_lock)
+
+        await context.close()
+
+async def scrape_marks():
     csv_file = sys.argv[1] if len(sys.argv) > 1 else "usns.csv"
     usn_list = load_usns(csv_file)
 
@@ -555,133 +560,21 @@ def scrape_marks():
 
     init_csv()
     print(f"[*] Loaded {len(usn_list)} USN(s) from {csv_file}")
+    print(f"[*] Starting concurrent processing with {CONCURRENT_WORKERS} coroutines")
 
-    p = sync_playwright().start()
-    _playwright = p
-    browser = p.chromium.launch(headless=False)
-    _browser = browser
-    context = browser.new_context(ignore_https_errors=True)
-    page = context.new_page()
+    csv_lock = asyncio.Lock()
+    semaphore = asyncio.Semaphore(CONCURRENT_WORKERS)
 
-    # --- SETUP DIALOG INTERCEPTION ---
-    dialog_state = {"message": None}
-    page.on("dialog", functools.partial(handle_dialog, dialog_state))
-    # ---------------------------------
-
-    for idx, usn in enumerate(usn_list, 1):
-        print("\n" + "=" * 60)
-        print(f"[{idx}/{len(usn_list)}] Processing USN: {usn}")
-        print("=" * 60)
-
-        success = False
-        for attempt in range(1, 17):  # Retry up to 7 times (fast with ddddocr)
-            dialog_state["message"] = None  # Reset dialog state for this attempt
-            if attempt > 1:
-                print(f"[*] Retry attempt {attempt} for USN: {usn}")
-
-            try:
-                page.goto(URL, wait_until="domcontentloaded")
-
-                # Wait for USN field and auto-fill it
-                page.wait_for_selector("#usn", timeout=15000)
-                page.fill("#usn", usn)
-                print(f"[+] Filled USN: {usn}")
-
-                page.wait_for_selector("#captcha", timeout=15000)
-                img_elem = page.locator("#captcha")
-                target_image_path = os.path.join("results", f"img_{usn}_attempt{attempt}.png")
-                img_elem.screenshot(path=target_image_path)
-                print(f"[+] Saved captcha image to {target_image_path}")
-
-                # Fast local OCR with multi-model consensus (replaces slow agy LLM)
-                extracted_text = extract_text_with_ocr(target_image_path)
-
-                # Delete captcha screenshot — no longer needed after OCR
-                try:
-                    os.remove(target_image_path)
-                    print(f"[~] Deleted captcha image: {target_image_path}")
-                except OSError:
-                    pass
-
-                print(f"[+] Using ddddocr consensus solver for security code: {extracted_text!r}")
-
-                # Auto-focus the input box and prefill extracted security code
-                page.focus("#securityCode")
-                if extracted_text:
-                    page.fill("#securityCode", extracted_text, timeout=1000)
-
-                page.wait_for_timeout(5500)
-                # Click Result button
-                result_button_selector = "#result_form > div.uk-margin.uk-text-right > button"
-                print(f"[*] Clicking Result button")
-                page.wait_for_selector(result_button_selector, timeout=10000)
-                
-                # Click using JavaScript to ensure it fires reliably
-                page.evaluate(f"document.querySelector('{result_button_selector}').click()")
-
-                print("Waiting for results table to load (or page to change)...")
-                
-                # Wait briefly to allow any dialogs to appear
-                page.wait_for_timeout(2500)
-                
-                if dialog_state["message"]:
-                    print(f"[-] Form rejected with alert: {dialog_state['message']}. Retrying...")
-                    continue  # Jump to the next attempt in the loop
-                    
-                try:
-                    # Wait for results or summary card to render
-                    page.wait_for_selector("table, .cn-result-card", timeout=15000)
-                except Exception as e:
-                    # If it timed out, check if the table is still missing (page might have reloaded without alert)
-                    if not page.locator("table, .cn-result-card").count():
-                        print("[-] Results table didn't load (captcha might have failed without alert). Retrying...")
-                        continue
-                    else:
-                        raise e
-
-                print("[+] Results loaded!")
-                page.wait_for_timeout(700)
-
-                # Link selector to open the full detailed page
-                details_link_selector = "body > div.uk-container > div.uk-padding-small.cn-result-card.uk-margin-small-top.uk-margin-medium-bottom > div > div:nth-child(2) > div > div.uk-text-right.cnv-align > a"
-
-                try:
-                    print(f"[*] Looking for detailed grade card link...")
-                    page.wait_for_selector(details_link_selector, timeout=10000)
-                    print(f"[+] Found link, clicking to navigate to detail page...")
-
-                    with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
-                        page.click(details_link_selector)
-
-                    print(f"[+] Successfully navigated to detailed page: {page.url}")
-                    page.wait_for_timeout(1500)
-                except Exception as link_err:
-                    print(f"[-] Notice: Could not click detail link (or already on page): {link_err}")
-
-                # Extract structured table and write directly to CSV
-                extract_and_append_data(page, usn)
-
-                # Save a screenshot of the results page — fixed name so re-runs overwrite
-                result_screenshot_path = os.path.join("results", f"img_{usn}.png")
-                page.screenshot(path=result_screenshot_path, full_page=True)
-                print(f"[+] Saved results page screenshot: {result_screenshot_path}")
-                
-                success = True
-                break  # Successful, break out of the retry loop!
-
-            except Exception as e:
-                print(f"[-] Error processing {usn} on attempt {attempt}: {e}")
-
-        if not success:
-            print(f"[-] Exhausted all 7 attempts for {usn}. Moving to the next...")
-            append_failed_usn(usn)
-
-        if idx < len(usn_list):
-            print("\nProceeding to next USN in 1 seconds...")
-            time.sleep(1)
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=False)
+        tasks = []
+        for usn in usn_list:
+            tasks.append(asyncio.create_task(process_usn(usn, browser, semaphore, csv_lock)))
+            
+        await asyncio.gather(*tasks)
 
     print("\n[*] Finished processing all USNs.")
     _cleanup()
 
 if __name__ == "__main__":
-    scrape_marks()
+    asyncio.run(scrape_marks())
