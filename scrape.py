@@ -8,8 +8,8 @@ import concurrent.futures
 import asyncio
 import ddddocr
 from playwright.async_api import async_playwright
+import threading
 import subprocess, json, os
-
 try:
     from dotenv import load_dotenv
     load_dotenv()
@@ -236,6 +236,10 @@ def extract_text_from_image_with_antigravity(image_path: str) -> str:
 
 
 
+_ocr_default = None
+_ocr_beta = None
+_ocr_lock = threading.Lock()
+
 def extract_text_with_ocr(image_path: str) -> str:
     """Multi-model consensus captcha solver using ddddocr.
 
@@ -247,24 +251,31 @@ def extract_text_with_ocr(image_path: str) -> str:
       3. If both have 5 chars but disagree, do character-level voting.
       4. Fallback: return whichever is longer.
     """
+    global _ocr_default, _ocr_beta
+    
     abs_path = os.path.abspath(image_path)
     print(f" [ocr] Running multi-model consensus captcha solver on {abs_path}")
 
     ALLOWED_CHARS = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
     EXPECTED_LEN = 5
 
+    # Initialize models once globally
+    if _ocr_default is None:
+        with _ocr_lock:
+            if _ocr_default is None:
+                print(" [ocr] Initializing ddddocr models into memory...")
+                _ocr_default = ddddocr.DdddOcr(show_ad=False)
+                _ocr_default.set_ranges(ALLOWED_CHARS)
+                _ocr_beta = ddddocr.DdddOcr(show_ad=False, beta=True)
+                _ocr_beta.set_ranges(ALLOWED_CHARS)
+
     try:
         with open(abs_path, "rb") as f:
             img_bytes = f.read()
 
         # ── Run both models ──────────────────────────────────────────
-        ocr_default = ddddocr.DdddOcr(show_ad=False)
-        ocr_default.set_ranges(ALLOWED_CHARS)
-        result_default = ocr_default.classification(img_bytes).strip()
-
-        ocr_beta = ddddocr.DdddOcr(show_ad=False, beta=True)
-        ocr_beta.set_ranges(ALLOWED_CHARS)
-        result_beta = ocr_beta.classification(img_bytes).strip()
+        result_default = _ocr_default.classification(img_bytes).strip()
+        result_beta = _ocr_beta.classification(img_bytes).strip()
 
         print(f" [ocr]   default model: {result_default!r} (len={len(result_default)})")
         print(f" [ocr]   beta model:    {result_beta!r} (len={len(result_beta)})")
