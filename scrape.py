@@ -150,7 +150,7 @@ class AntigravitySession:
             print(f" [-] Failed to start agy persistent session: {e}", flush=True)
             self.proc = None
 
-    def query(self, prompt: str, timeout: float = 25.0) -> str:
+    def query(self, prompt: str, timeout: float = 45.0) -> str:
         if self.proc is None or self.proc.poll() is not None:
             self._start_process()
             if self.proc is None:
