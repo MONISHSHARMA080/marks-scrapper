@@ -16,56 +16,92 @@ except ImportError:
     pass  # dotenv optional — set GEMINI_API_KEY in your shell env instead
 
 
-# ── Graceful browser cleanup ──────────────────────────────────────────────────
-# Holds the active Playwright browser instance and persistent agy session
-_browser = None
+# ── Graceful shutdown ─────────────────────────────────────────────────────────
+# Holds the active Playwright browser instance and persistent agy session.
+_browser   = None
 _playwright = None
 _agy_session = None
+_shutting_down = False  # ensures _cleanup() is idempotent across atexit + signals
+
+
+def _close_in_thread(fn, label: str, timeout: float = 5.0):
+    """Run a blocking close() call in a daemon thread with a timeout.
+
+    Playwright's browser.close() and playwright.stop() can hang if the
+    browser process is frozen. Running them off the main thread lets us
+    move on after `timeout` seconds instead of blocking forever.
+    """
+    import threading
+    t = threading.Thread(target=fn, daemon=True, name=f"cleanup-{label}")
+    t.start()
+    t.join(timeout=timeout)
+    if t.is_alive():
+        print(f"[cleanup] Warning: {label} did not finish within {timeout}s — continuing anyway.", flush=True)
+
 
 def _cleanup():
-    """Close the browser, Playwright runtime, and agy persistent session."""
-    global _browser, _playwright, _agy_session
+    """Release all resources: agy subprocess, Playwright browser, and runtime.
+
+    Safe to call multiple times; only the first call does any work.
+    """
+    global _browser, _playwright, _agy_session, _shutting_down
+    if _shutting_down:
+        return
+    _shutting_down = True
+
     if _agy_session is not None:
+        print("[cleanup] Closing Antigravity session…", flush=True)
         try:
-            print("\n[cleanup] Closing Antigravity session…", flush=True)
             _agy_session.close()
-        except BaseException:
+        except Exception:
             pass
         _agy_session = None
-    if _browser is not None:
-        try:
-            print("\n[cleanup] Closing browser…", flush=True)
-            _browser.close()
-        except BaseException:
-            pass
-        _browser = None
-    if _playwright is not None:
-        try:
-            print("\n[cleanup] Closing Playwright…", flush=True)
-            _playwright.stop()
-        except BaseException:
-            pass
-        _playwright = None
 
-def _signal_handler(signum, frame):
-    """Handle SIGINT (Ctrl-C), SIGTERM, and SIGTSTP (Ctrl-Z) gracefully."""
-    print(f"\n[cleanup] Received signal {signum}. Shutting down…", flush=True)
+    if _browser is not None:
+        print("[cleanup] Closing browser…", flush=True)
+        browser = _browser
+        _browser = None
+        _close_in_thread(browser.close, "browser")
+
+    if _playwright is not None:
+        print("[cleanup] Closing Playwright…", flush=True)
+        pw = _playwright
+        _playwright = None
+        _close_in_thread(pw.stop, "playwright")
+
+
+def _handle_exit_signal(signum, frame):
+    """SIGINT / SIGTERM: clean up and exit."""
+    sig_name = signal.Signals(signum).name
+    print(f"\n[cleanup] Received {sig_name}. Shutting down…", flush=True)
     _cleanup()
     sys.exit(0)
 
+
+def _handle_sigtstp(signum, frame):
+    """SIGTSTP (Ctrl-Z): clean up, then actually suspend the process.
+
+    Re-raising SIGTSTP after restoring the default handler lets the terminal
+    do the right thing (suspend us). Without this, catching the signal and
+    calling sys.exit() fights the terminal on every subsequent Ctrl-Z.
+    After a `fg` resume, SIGTSTP is re-registered so Ctrl-Z still works.
+    """
+    print("\n[cleanup] Received SIGTSTP. Cleaning up before suspend…", flush=True)
+    _cleanup()
+    # Restore default and re-raise so the OS actually suspends the process.
+    signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGTSTP)
+    # Re-register after the process resumes (SIGCONT received).
+    signal.signal(signal.SIGTSTP, _handle_sigtstp)
+
+
 atexit.register(_cleanup)
-signal.signal(signal.SIGINT,  _signal_handler)
-signal.signal(signal.SIGTERM, _signal_handler)
+signal.signal(signal.SIGINT,  _handle_exit_signal)
+signal.signal(signal.SIGTERM, _handle_exit_signal)
 if hasattr(signal, "SIGTSTP"):
-    signal.signal(signal.SIGTSTP, _signal_handler)
+    signal.signal(signal.SIGTSTP, _handle_sigtstp)
 # ─────────────────────────────────────────────────────────────────────────────
 
-try:
-    from google import genai
-    from google.genai import types as genai_types
-    _GENAI_AVAILABLE = True
-except ImportError:
-    _GENAI_AVAILABLE = False
 
 class AntigravitySession:
     """Manages a persistent, warm agy CLI process over NDJSON streaming pipes.
@@ -73,7 +109,7 @@ class AntigravitySession:
     Avoids the 15-25s cold-start penalty per captcha, eliminates repeated
     tool/plugin scans, and prevents terminal signal suspension (SIGTTIN/do_signal_stop).
     """
-    def __init__(self, model: str = "gemini-3.7-flash-low", effort: str = "low"):
+    def __init__(self, model: str = "gemini-3.7-flash", effort: str = "medium"):
         self.model = model
         self.effort = effort
         self.proc = None
@@ -168,7 +204,7 @@ def extract_text_from_image_with_antigravity(
         "Extract all text exactly as written. "
         "Strictly preserve letter capitalization (differentiate uppercase and "
         "lowercase characters carefully, do not convert uppercase letters to "
-        "lowercase). Reply with only the text."
+        "lowercase). this is a captcha make sure you think a little, I want exact text make no mistakes. Reply with only the text."
     ),
 ) -> str:
     global _agy_session
@@ -382,26 +418,6 @@ def handle_dialog(dialog_state, dialog):
     except Exception:
         pass
 
-def _run_gemini(target_image_path: str) -> str:
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if _GENAI_AVAILABLE and api_key:
-        try:
-            client = genai.Client(api_key=api_key)
-            with open(target_image_path, "rb") as f:
-                img_bytes = f.read()
-            response = client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=[
-                    genai_types.Part.from_bytes(data=img_bytes, mime_type="image/png"),
-                    "Extract all text exactly as written in this captcha. Strictly preserve letter capitalization. Reply with ONLY the text."
-                ]
-            )
-            return response.text.strip() if response.text else ""
-        except Exception as e:
-            print(f"  [-] Gemini API error: {e}")
-            return ""
-    else:
-        return ""
 
 def _run_agy(target_image_path: str) -> str:
     return extract_text_from_image_with_antigravity(target_image_path)
@@ -457,26 +473,26 @@ def scrape_marks():
 
                 page.wait_for_selector("#captcha", timeout=15000)
                 img_elem = page.locator("#captcha")
-                target_image_path = os.path.join("results", f"img_{usn}.png")
+                target_image_path = os.path.join("results", f"img_{usn}_attempt{attempt}.png")
                 img_elem.screenshot(path=target_image_path)
                 print(f"[+] Saved image to {target_image_path}")
 
-                # Run Gemini API and agy concurrently
-                with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-                    f_gemini = pool.submit(_run_gemini, target_image_path)
-                    f_agy    = pool.submit(_run_agy, target_image_path)
-                    concurrent.futures.wait([f_gemini, f_agy])
-                    
-                    gemini_text = f_gemini.result()
-                    agy_text = f_agy.result()
+                # Run agy
+                agy_text = _run_agy(target_image_path)
+
+                # Delete captcha screenshot — no longer needed after OCR
+                try:
+                    os.remove(target_image_path)
+                    print(f"[~] Deleted captcha image: {target_image_path}")
+                except OSError:
+                    pass
 
                 print("-" * 40)
-                print(f"  Gemini API      : {gemini_text!r}")
                 print(f"  Antigravity CLI : {agy_text!r}")
                 print("-" * 40 + "\n")
 
-                # Prioritize Pattern A (Antigravity CLI persistent session), then Gemini API
-                extracted_text = agy_text or gemini_text 
+                # Prioritize Pattern A (Antigravity CLI persistent session)
+                extracted_text = agy_text 
                 
                 # Convert to lowercase since this portal uses lowercase captchas
                 if extracted_text:
@@ -518,7 +534,7 @@ def scrape_marks():
                         raise e
 
                 print("[+] Results loaded!")
-                page.wait_for_timeout(1000)
+                page.wait_for_timeout(700)
 
                 # Link selector to open the full detailed page
                 details_link_selector = "body > div.uk-container > div.uk-padding-small.cn-result-card.uk-margin-small-top.uk-margin-medium-bottom > div > div:nth-child(2) > div > div.uk-text-right.cnv-align > a"
@@ -538,6 +554,11 @@ def scrape_marks():
 
                 # Extract structured table and write directly to CSV
                 extract_and_append_data(page, usn)
+
+                # Save a screenshot of the results page — fixed name so re-runs overwrite
+                result_screenshot_path = os.path.join("results", f"img_{usn}.png")
+                page.screenshot(path=result_screenshot_path, full_page=True)
+                print(f"[+] Saved results page screenshot: {result_screenshot_path}")
                 
                 success = True
                 break  # Successful, break out of the retry loop!
@@ -550,8 +571,8 @@ def scrape_marks():
             append_failed_usn(usn)
 
         if idx < len(usn_list):
-            print("\nProceeding to next USN in 2 seconds...")
-            time.sleep(2)
+            print("\nProceeding to next USN in 1 seconds...")
+            time.sleep(1)
 
     print("\n[*] Finished processing all USNs.")
     _cleanup()
