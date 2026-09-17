@@ -314,7 +314,9 @@ def extract_text_with_ocr(image_path: str) -> str:
         # ── Consensus logic ──────────────────────────────────────────
         # Rule 1: Both agree (case-insensitive) → high confidence
         if result_default.lower() == result_beta.lower():
-            winner = result_default.lower()
+            # Return the BETA model's result here! 
+            # The default model forces lowercase, so we MUST use beta to preserve case.
+            winner = result_beta
             print(f" [ocr]   consensus: both models agree → {winner!r}")
             return winner
 
@@ -322,29 +324,33 @@ def extract_text_with_ocr(image_path: str) -> str:
         def_ok = len(result_default) == EXPECTED_LEN
         beta_ok = len(result_beta) == EXPECTED_LEN
         if def_ok and not beta_ok:
-            winner = result_default.lower()
+            winner = result_default  # Default is lowercase, but it's the only one with 5 chars
             print(f" [ocr]   consensus: default has {EXPECTED_LEN} chars, beta doesn't → {winner!r}")
             return winner
         if beta_ok and not def_ok:
-            winner = result_beta.lower()
+            winner = result_beta
             print(f" [ocr]   consensus: beta has {EXPECTED_LEN} chars, default doesn't → {winner!r}")
             return winner
 
         # Rule 3: Both have 5 chars but disagree → character-level vote
         if def_ok and beta_ok:
             voted = []
-            for d_ch, b_ch in zip(result_default.lower(), result_beta.lower()):
-                # Prefer default model since it's more consistent overall
-                voted.append(d_ch)
+            for d_ch, b_ch in zip(result_default, result_beta):
+                if d_ch.lower() == b_ch.lower():
+                    # They agree on the letter, but Beta has the correct case
+                    voted.append(b_ch)
+                else:
+                    # They disagree on the character entirely. Default is often better at shapes.
+                    voted.append(d_ch)
             winner = "".join(voted)
-            print(f" [ocr]   consensus: char-level vote (default preferred) → {winner!r}")
+            print(f" [ocr]   consensus: char-level vote → {winner!r}")
             return winner
 
         # Rule 4: Neither has correct length → return the longer one
         if len(result_default) >= len(result_beta):
-            winner = result_default.lower()
+            winner = result_default
         else:
-            winner = result_beta.lower()
+            winner = result_beta
         print(f" [ocr]   consensus: fallback (longer result) → {winner!r}")
         return winner
 
@@ -568,7 +574,7 @@ def scrape_marks():
         print("=" * 60)
 
         success = False
-        for attempt in range(1, 10):  # Retry up to 7 times (fast with ddddocr)
+        for attempt in range(1, 17):  # Retry up to 7 times (fast with ddddocr)
             dialog_state["message"] = None  # Reset dialog state for this attempt
             if attempt > 1:
                 print(f"[*] Retry attempt {attempt} for USN: {usn}")
@@ -596,10 +602,6 @@ def scrape_marks():
                     print(f"[~] Deleted captcha image: {target_image_path}")
                 except OSError:
                     pass
-
-                # Convert to lowercase since this portal uses lowercase captchas
-                if extracted_text:
-                    extracted_text = extracted_text.lower()
 
                 print(f"[+] Using ddddocr consensus solver for security code: {extracted_text!r}")
 
