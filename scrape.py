@@ -17,7 +17,7 @@ except ImportError:
     pass
 
 # Variables for concurrency
-CONCURRENT_WORKERS = 7
+CONCURRENT_WORKERS = 9
 
 
 
@@ -473,23 +473,9 @@ async def append_failed_usn(usn: str, csv_lock: asyncio.Lock):
 def _run_agy(target_image_path: str) -> str:
     return extract_text_from_image_with_antigravity(target_image_path)
 
-async def process_usn(usn, browser, csv_lock, worker_id):
-    context = await browser.new_context(ignore_https_errors=True)
-    page = await context.new_page()
-
-    dialog_state = {"message": None}
-    async def handle_dialog(dialog):
-        dialog_state["message"] = dialog.message
-        print(f"  [Worker {worker_id}] [-] Alert intercepted for {usn}: {dialog.message}")
-        try:
-            await dialog.accept()
-        except Exception:
-            pass
-
-    page.on("dialog", handle_dialog)
-
+async def process_usn(usn, page, dialog_state, csv_lock, worker_id):
     success = False
-    for attempt in range(1, 25):
+    for attempt in range(1, 35):
         dialog_state["message"] = None
         if attempt > 1:
             print(f"[Worker {worker_id}] [*] Retry attempt {attempt} for USN: {usn}")
@@ -565,15 +551,30 @@ async def process_usn(usn, browser, csv_lock, worker_id):
         print(f"[Worker {worker_id}] [-] Exhausted all attempts for {usn}.")
         await append_failed_usn(usn, csv_lock)
 
-    await context.close()
-
 async def worker(worker_id: int, queue: asyncio.Queue, browser, csv_lock: asyncio.Lock):
+    context = await browser.new_context(ignore_https_errors=True)
+    page = await context.new_page()
+
+    dialog_state = {"message": None, "usn": None}
+    async def handle_dialog(dialog):
+        dialog_state["message"] = dialog.message
+        current_usn = dialog_state.get("usn", "unknown")
+        print(f"  [Worker {worker_id}] [-] Alert intercepted for {current_usn}: {dialog.message}")
+        try:
+            await dialog.accept()
+        except Exception:
+            pass
+
+    page.on("dialog", handle_dialog)
+
     while True:
         try:
             usn = queue.get_nowait()
         except asyncio.QueueEmpty:
             break
             
+        dialog_state["usn"] = usn
+        
         # Check if we should skip this USN because it already has valid data
         should_skip = False
         async with csv_lock:
@@ -594,14 +595,16 @@ async def worker(worker_id: int, queue: asyncio.Queue, browser, csv_lock: asynci
 
         print(f"\n[Worker {worker_id}] [*] Processing USN: {usn}")
         try:
-            await process_usn(usn, browser, csv_lock, worker_id)
+            await process_usn(usn, page, dialog_state, csv_lock, worker_id)
         except Exception as e:
             print(f"[Worker {worker_id}] [-] Unhandled error on {usn}: {e}")
         finally:
             queue.task_done()
+            
+    await context.close()
 
 async def scrape_marks():
-    csv_file = sys.argv[1] if len(sys.argv) > 1 else "usns.csv"
+    csv_file = sys.argv[1] if len(sys.argv) > 1 else "usn.csv"
     usn_list = load_usns(csv_file)
 
     if not usn_list:
