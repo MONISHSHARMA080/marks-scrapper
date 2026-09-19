@@ -17,7 +17,7 @@ except ImportError:
     pass
 
 # Variables for concurrency
-CONCURRENT_WORKERS = 9
+CONCURRENT_WORKERS = 10
 
 
 
@@ -475,7 +475,7 @@ def _run_agy(target_image_path: str) -> str:
 
 async def process_usn(usn, page, dialog_state, csv_lock, worker_id):
     success = False
-    for attempt in range(1, 35):
+    for attempt in range(1, 55):
         dialog_state["message"] = None
         if attempt > 1:
             print(f"[Worker {worker_id}] [*] Retry attempt {attempt} for USN: {usn}")
