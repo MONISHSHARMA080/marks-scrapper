@@ -475,7 +475,7 @@ def _run_agy(target_image_path: str) -> str:
 
 async def process_usn(usn, page, dialog_state, csv_lock, worker_id):
     success = False
-    for attempt in range(1, 55):
+    for attempt in range(1, 100):
         dialog_state["message"] = None
         if attempt > 1:
             print(f"[Worker {worker_id}] [*] Retry attempt {attempt} for USN: {usn}")
