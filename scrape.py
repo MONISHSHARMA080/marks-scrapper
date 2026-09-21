@@ -17,7 +17,7 @@ except ImportError:
     pass
 
 # Variables for concurrency
-CONCURRENT_WORKERS = 10
+CONCURRENT_WORKERS = 2
 
 
 
