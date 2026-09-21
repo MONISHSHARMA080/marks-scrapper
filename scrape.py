@@ -516,6 +516,13 @@ async def process_usn(usn, page, dialog_state, csv_lock, worker_id):
                 print(f"[Worker {worker_id}] [-] Form rejected with alert for {usn}: {dialog_state['message']}. Retrying...")
                 continue
                 
+            page_text = await page.evaluate("document.body.innerText")
+            if "your USN could not be found" in page_text:
+                print(f"[Worker {worker_id}] [-] USN {usn} not found in database. Recording to a.txt and skipping.")
+                with open("a.txt", "a") as f:
+                    f.write(usn + "\n")
+                break
+
             try:
                 await page.wait_for_selector("table, .cn-result-card", timeout=15000)
             except Exception as e:
@@ -604,7 +611,7 @@ async def worker(worker_id: int, queue: asyncio.Queue, browser, csv_lock: asynci
     await context.close()
 
 async def scrape_marks():
-    csv_file = sys.argv[1] if len(sys.argv) > 1 else "usn.csv"
+    csv_file = sys.argv[1] if len(sys.argv) > 1 else "refined_usn.csv"
     usn_list = load_usns(csv_file)
 
     if not usn_list:
